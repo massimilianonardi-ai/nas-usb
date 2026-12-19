@@ -1,0 +1,16 @@
+[Unit]
+Description=NAS-USB storage lifecycle
+After=local-fs.target systemd-udevd.service
+Before=smbd.service nmbd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nas-usb _start
+ExecStopPost=/usr/local/sbin/nas-usb _stop
+TimeoutStartSec=900
+TimeoutStopSec=900
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

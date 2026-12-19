@@ -1,0 +1,350 @@
+#!/bin/sh
+# NAS-USB: POSIX shell; Linux storage utilities are intentionally platform-specific.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+LC_ALL=C
+export LC_ALL
+umask 077
+VERSION=0.2.1
+CONF=/etc/nas-usb/nas-usb.conf
+SYS=/sys
+RUN=/run/nas-usb
+ROOT=/srv/nas
+MI=/proc/self/mountinfo
+SWAPS=/proc/swaps
+log() { printf '%s\n' "nas-usb: $*" >&2; }
+fail() { log "ERROR: $*"; return 1; }
+run() { timeout -k 3s 45s "$@"; }
+number() { case $1 in ''|*[!0-9]*|0[0-9]*) return 1;; esac; [ "${#1}" -le 10 ]; }
+pci_name() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$'; }
+timer() { case $1 in 30|60|90|120) echo "$((240+$1/30))";; *) number "$1" && [ "$1" -le 20 ] && echo "$(($1*12))";; esac; }
+config() {
+    controller= startup_wait=15 standby_minutes=30 gid=0
+    [ -f "$CONF" ] || { fail "Missing $CONF"; return 1; }
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in ''|'#'*) continue;; esac
+        case $line in
+            controller=*) controller=${line#*=};;
+            startup_wait=*) startup_wait=${line#*=};;
+            standby_minutes=*) standby_minutes=${line#*=};;
+            gid=*) gid=${line#*=};;
+            *) fail "Unknown configuration entry: $line"; return 1;;
+        esac
+    done < "$CONF"
+    pci_name "$controller" && [ -r "$SYS/bus/pci/devices/$controller/class" ] &&
+        case $(cat "$SYS/bus/pci/devices/$controller/class") in 0x0c03*) true;; *) false;; esac || { fail 'Configure a valid USB PCI controller in the guest'; return 1; }
+    number "$startup_wait" && [ "$startup_wait" -le 60 ] && number "$gid" && [ "$gid" -le 2147483647 ] && timer "$standby_minutes" >/dev/null || { fail 'Invalid configuration values'; return 1; }
+}
+# Output nearest PCI ancestor only if an external USB hub is an ancestor.
+scope() (
+    p=$(readlink -e "$SYS/class/block/$1") || exit 1
+    hub=no
+    while [ "$p" != / ]; do
+        name=${p##*/}
+        if pci_name "$name"; then
+            [ "$hub" = yes ] && printf '%s\n' "$name"
+            exit
+        fi
+        case $name in [0-9]*-[0-9]*)
+            if [ -r "$p/bDeviceClass" ] && [ "$(cat "$p/bDeviceClass")" = 09 ]; then hub=yes; fi;;
+        esac
+        p=${p%/*}; [ -n "$p" ] || p=/
+    done
+    exit 1
+)
+disks() (
+    for p in "$SYS"/class/block/sd*; do
+        [ -d "$p" ] || continue
+        [ ! -f "$p/partition" ] && [ "$(cat "$p/device/type" 2>/dev/null)" = 0 ] || continue
+        d=${p##*/}; pci=$(scope "$d") || continue
+        [ -z "$1" ] || [ "$pci" = "$1" ] || continue
+        seq=$(cat "$p/diskseq" 2>/dev/null) || continue
+        number "$seq" || continue
+        printf '%s %s %s\n' "$d" "$seq" "$pci"
+    done
+)
+nodes() (
+    printf '%s\n' "$1"
+    p=$(readlink -e "$SYS/class/block/$1") || exit 1
+    for n in "$p"/*/partition; do
+        [ -f "$n" ] || continue
+        n=${n%/partition}; printf '%s\n' "${n##*/}"
+    done
+)
+# Check disk generation, scope, ancestry and actual device number before I/O.
+identity() (
+    [ "$(scope "$1")" = "$controller" ] && [ "$(cat "$SYS/class/block/$1/diskseq" 2>/dev/null)" = "$2" ] || exit 1
+    dp=$(readlink -e "$SYS/class/block/$1") || exit 1
+    np=$(readlink -e "$SYS/class/block/$3") || exit 1
+    case $np in "$dp"|"$dp"/*) :;; *) exit 1;; esac
+    [ -b "/dev/$3" ] || exit 1
+    mm=$(cat "$np/dev") || exit 1
+    hex=$(stat -Lc '%t %T' "/dev/$3") || exit 1
+    set -- $hex
+    [ "$#" = 2 ] || exit 1
+    [ "$mm" = "$((0x$1)):$((0x$2))" ] || exit 1
+    printf '%s %s\n' "$np" "$mm"
+)
+verify() { identity "$1" "$2" "$3" >/dev/null || fail "Device identity changed or unavailable: $3"; }
+# Only simple on-disk filesystems. blkid low-level probe detects ambiguity.
+probe() { run blkid -p -s "$2" -o value "/dev/$1"; }
+supported() { case $1 in ext2|ext3|ext4|xfs|ntfs|exfat|vfat) return 0;; *) return 1;; esac; }
+volumes() (
+    disk=$1; seq=$2
+    all=$(nodes "$disk") || exit 1
+    set -- $all
+    if [ "$#" -gt 1 ]; then shift; fi
+    for n do
+        verify "$disk" "$seq" "$n" || continue
+        fs=$(probe "$n" TYPE 2>/dev/null) || { log "No unambiguous filesystem: $n"; continue; }
+        supported "$fs" || continue
+        if [ ! -f "$SYS/class/block/$n/partition" ] && probe "$n" PTTYPE >/dev/null 2>&1; then continue; fi
+        printf '%s\n' "$n"
+    done
+)
+safe_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-70 | sed 's/^[._-]*//;s/[._-]*$//'; }
+options() (
+    o=$2,nosuid,nodev,noexec,noatime
+    case $1:$2 in ext3:ro|ext4:ro) o=$o,noload;; xfs:ro) o=$o,norecovery;; esac
+    case $1 in ntfs|exfat|vfat) o=$o,uid=0,gid=$gid,fmask=0117,dmask=0007;; esac
+    printf '%s\n' "$o"
+)
+mounts() (
+    mm=$(cat "$SYS/class/block/$1/dev") || exit 1
+    awk -v mm="$mm" '$3==mm {print $5}' "$MI"
+)
+occupied() { awk -v p="$1" '$5==p || index($5,p "/")==1 {found=1} END{exit !found}' "$MI"; }
+mode() { awk -v p="$1" '$5==p {n++; m=($6 ~ /(^|,)ro(,|$)/ ? "ro" : "rw")} END{if(n==1) print m; else exit 1}' "$MI"; }
+unused_node() (
+    m=$(mounts "$1") || exit 1
+    [ -z "$m" ] || { fail "$1 still mounted"; exit 1; }
+    for h in "$SYS/class/block/$1/holders/"*; do ! ls -d -- "$h" >/dev/null 2>&1 || { fail "$1 has holders"; exit 1; }; done
+    # Refuse active swap even when named by an alias.
+    while read -r dev rest; do
+        [ "$dev" != Filename ] || continue
+        [ "$(readlink -f "$dev")" != "/dev/$1" ] || { fail "$1 is swap"; exit 1; }
+    done < "$SWAPS"
+)
+record() (
+    id=$(identity "$1" "$2" "$3") || exit 1
+    printf '%s\n%s\n' "$id" "$2"
+)
+owned() (
+    case $4 in "$ROOT"/*) name=${4#"$ROOT"/};; *) exit 1;; esac
+    case $name in ''|*/*|*[!A-Za-z0-9._-]*) exit 1;; esac
+    [ -f "$RUN/mounts/$name" ] || exit 1
+    rec=$(record "$1" "$2" "$3") || exit 1
+    [ "$(cat "$RUN/mounts/$name")" = "$rec" ]
+)
+choose_path() (
+    label=$(probe "$3" LABEL 2>/dev/null) || label=
+    uuid=$(probe "$3" UUID 2>/dev/null) || uuid=
+    name=$(safe_name "${label:-${uuid:-$3}}")
+    [ -n "$name" ] || name=$3
+    path=$ROOT/$name
+    if occupied "$path" || { [ -f "$RUN/mounts/$name" ] && ! owned "$1" "$2" "$3" "$path"; }; then
+        suffix=$(safe_name "${uuid:-$3}"); [ -n "$suffix" ] || suffix=$3
+        path=$path--$suffix
+        if occupied "$path" || { [ -f "$RUN/mounts/${path##*/}" ] && ! owned "$1" "$2" "$3" "$path"; }; then path=$path--$3; fi
+    fi
+    printf '%s\n' "$path"
+)
+mount_volume() (
+    verify "$1" "$2" "$3" || exit 1
+    fs=$(probe "$3" TYPE) && supported "$fs" || { fail "Unsupported filesystem: $3"; exit 1; }
+    if [ ! -f "$SYS/class/block/$3/partition" ]; then
+        [ "$(nodes "$1")" = "$1" ] && ! probe "$3" PTTYPE >/dev/null 2>&1 || { fail 'Disk has partitions or partition table'; exit 1; }
+    fi
+    old=$(mounts "$3") || exit 1
+    if [ -n "$old" ]; then
+        owned "$1" "$2" "$3" "$old" || { fail "Foreign/multiple mounts: $3"; exit 1; }
+        log "Already mounted: $old"; exit 0
+    fi
+    unused_node "$3" || exit 1
+    if [ "$1" != "$3" ]; then unused_node "$1" || exit 1; fi
+    path=${5:-}; [ -n "$path" ] || path=$(choose_path "$1" "$2" "$3") || exit 1
+    case $path in "$ROOT"/*) name=${path#"$ROOT"/};; *) exit 1;; esac
+    case $name in ''|.|..|*/*|*[!A-Za-z0-9._-]*) exit 1;; esac
+    [ ! -L "$path" ] && ! occupied "$path" || { fail "Occupied/unsafe mountpoint: $path"; exit 1; }
+    if [ -f "$RUN/mounts/$name" ] && ! owned "$1" "$2" "$3" "$path"; then fail "Reserved mountpoint: $path"; exit 1; fi
+    if ! ls -d -- "$path" >/dev/null 2>&1; then mkdir -m 000 "$path" || exit 1; fi
+    [ -d "$path" ] && [ "$(stat -c %u "$path")" = 0 ] && [ -z "$(ls -A "$path")" ] || { fail "Unsafe/nonempty mountpoint: $path"; exit 1; }
+    chmod 000 "$path" || exit 1
+    unit=$(systemd-escape --path --suffix=mount "$path") || exit 1
+    drop=/run/systemd/system/$unit.d
+    mkdir -p "$drop" || exit 1
+    printf '[Unit]\nBefore=nas-usb.service\n' > "$drop/50-nas-usb.conf" || exit 1
+    run systemctl daemon-reload || exit 1
+    record "$1" "$2" "$3" > "$RUN/mounts/$name.tmp" && mv -f "$RUN/mounts/$name.tmp" "$RUN/mounts/$name" || exit 1
+    verify "$1" "$2" "$3" || exit 1
+    o=$(options "$fs" "$4") || exit 1
+    [ "$fs" != ntfs ] || fs=ntfs3
+    if ! run mount -t "$fs" -o "$o" -- "/dev/$3" "$path"; then
+        if ! occupied "$path"; then rm -f "$RUN/mounts/$name"; fi
+        fail "Mount failed: $3"; exit 1
+    fi
+    [ "$(mounts "$3")" = "$path" ] && [ "$(mode "$path")" = "$4" ] || { fail "Mount verification failed: $path"; exit 1; }
+    log "Mounted $3 $4 at $path"
+)
+unmount_volume() (
+    verify "$1" "$2" "$3" || exit 1
+    path=$(mounts "$3") || exit 1
+    [ -n "$path" ] || exit 0
+    owned "$1" "$2" "$3" "$path" || { fail "Foreign/multiple mounts: $3"; exit 1; }
+    # Reject nested/bind mounts; unmount performs filesystem flush.
+    [ "$(awk -v p="$path" '$5==p || index($5,p "/")==1 {n++} END{print n+0}' "$MI")" = 1 ] || { fail "Nested or stacked mount: $path"; exit 1; }
+    run umount -- "$path" || exit 1
+    [ -z "$(mounts "$3")" ] && ! occupied "$path" || { fail "Still mounted: $3"; exit 1; }
+    rm -f "$RUN/mounts/${path##*/}" || exit 1
+    log "Unmounted $path"
+)
+standby_disk() (
+    verify "$1" "$2" "$1" || exit 1
+    ns=$(nodes "$1") || exit 1
+    for n in $ns; do verify "$1" "$2" "$n" && unused_node "$n" || exit 1; done
+    verify "$1" "$2" "$1" && run hdparm -y "/dev/$1" || exit 1
+)
+activate_disk() (
+    verify "$1" "$2" "$1" || exit 1
+    vs=$(volumes "$1" "$2") || exit 1
+    rc=0
+    for v in $vs; do mount_volume "$1" "$2" "$v" ro || rc=1; done
+    if [ -z "$vs" ]; then log "No supported filesystem: $1"; fi
+    if [ -n "$vs" ] && [ "$rc" = 0 ]; then
+        verify "$1" "$2" "$1" && run hdparm -S "$(timer "$standby_minutes")" "/dev/$1" || log "Standby timer failed: $1"
+    fi
+    exit "$rc"
+)
+deactivate_disk() (
+    verify "$1" "$2" "$1" || exit 1
+    ns=$(nodes "$1") || exit 1
+    rc=0
+    for n in $ns; do unmount_volume "$1" "$2" "$n" || rc=1; done
+    [ "$rc" = 0 ] && standby_disk "$1" "$2"
+)
+change_volume() (
+    path=$(mounts "$3") && owned "$1" "$2" "$3" "$path" || { fail "Not mounted by nas-usb: $3"; exit 1; }
+    old=$(mode "$path") || exit 1
+    [ "$old" != "$4" ] || exit 0
+    unmount_volume "$1" "$2" "$3" || exit 1
+    if ! mount_volume "$1" "$2" "$3" "$4" "$path"; then
+        log 'Mode change failed; attempting restore'
+        if ! occupied "$path"; then mount_volume "$1" "$2" "$3" "$old" "$path" || log 'Restore failed'; fi
+        exit 1
+    fi
+)
+scan() (
+    run udevadm settle --timeout=20 || log 'udev settle failed'
+    snapshot=$(disks "$controller") || exit 1
+    rc=0
+    while read -r d seq pci; do
+        [ -n "$d" ] || continue
+        [ ! -f "$RUN/disabled/$d.$seq" ] || continue
+        activate_disk "$d" "$seq" || rc=1
+    done <<END
+$snapshot
+END
+    exit "$rc"
+)
+stop_all() (
+    snapshot=$(disks "$controller") || exit 1
+    rc=0
+    while read -r d seq pci; do
+        [ -n "$d" ] || continue
+        deactivate_disk "$d" "$seq" || { log "Cleanup failed: $d"; rc=1; }
+    done <<END
+$snapshot
+END
+    for r in "$RUN/mounts/"*; do
+        [ -f "$r" ] || continue
+        if occupied "$ROOT/${r##*/}"; then log "Residual mount: $ROOT/${r##*/}"; rc=1; fi
+    done
+    exit "$rc"
+)
+report() (
+    snapshot=$(disks "$controller") || exit 1
+    while read -r d seq pci; do
+        [ -n "$d" ] || continue
+        state=enabled; [ ! -f "$RUN/disabled/$d.$seq" ] || state=disabled
+        printf '%s (%s, diskseq=%s) %s\n' "/dev/$d" "$pci" "$seq" "$state"
+        ns=$(nodes "$d") || continue
+        for n in $ns; do
+            path=$(mounts "$n") || continue
+            if [ -n "$path" ] && owned "$d" "$seq" "$n" "$path"; then
+                printf '  /dev/%s %s %s\n' "$n" "$(mode "$path")" "$path"
+            elif [ -n "$path" ]; then printf '  /dev/%s foreign/multiple mount\n' "$n"
+            else printf '  /dev/%s unmounted\n' "$n"; fi
+            if [ "$1" = list ]; then
+                udevadm info --query=property --path="$SYS/class/block/$n" 2>/dev/null | sed -n '/^ID_FS_\(TYPE\|LABEL\|UUID\)=/s/^/    /p'
+            fi
+        done
+    done <<END
+$snapshot
+END
+)
+resolve() (
+    snapshot=$(disks "$controller") || exit 1
+    result= count=0
+    while read -r d seq pci; do
+        [ -n "$d" ] || continue
+        if [ "$2" = disk ]; then ns=$d; else ns=$(nodes "$d") || continue; fi
+        for n in $ns; do
+            if [ "$1" != "$n" ] && [ "$1" != "/dev/$n" ]; then
+                case $1 in /dev/*) continue;; esac
+                if printf '%s\n' "$1" | grep -Eq '^sd[a-z]+[0-9]*$'; then continue; fi
+                verify "$d" "$seq" "$n" || continue
+                u=$(probe "$n" UUID 2>/dev/null) || u=
+                l=$(probe "$n" LABEL 2>/dev/null) || l=
+                [ "$1" = "$u" ] || [ "$1" = "$l" ] || continue
+            fi
+            result="$d $seq $n"; count=$((count+1))
+        done
+    done <<END
+$snapshot
+END
+    [ "$count" = 1 ] || { fail "Unknown or ambiguous managed target: $1"; exit 1; }
+    printf '%s\n' "$result"
+)
+usage() { printf '%s\n' 'nas-usb start|stop|controllers|list|status|rescan' 'nas-usb enable|disable|standby|wake|power DISK' 'nas-usb mount|unmount PARTITION' 'nas-usb remount TARGET ro|rw'; }
+main() {
+    action=${1:-}; [ "$#" -eq 0 ] || shift
+    case $action in --version) echo "$VERSION"; return;; -h|--help) usage; return;; esac
+    case $action in start|stop|controllers|list|status|rescan|_start|_stop) [ "$#" = 0 ] || return 2;;
+        enable|disable|standby|wake|power|mount|unmount) [ "$#" = 1 ] && [ -n "$1" ] || return 2;;
+        remount) [ "$#" = 2 ] && [ -n "$1" ] || return 2; case $2 in ro|rw) :;; *) return 2;; esac;;
+        *) usage >&2; return 2;; esac
+    [ "$(id -u)" = 0 ] || { fail 'Run with sudo'; return 1; }
+    case $action in start|stop) systemctl "$action" nas-usb.service; return;; controllers) disks ''; return;; esac
+    config || return 1
+    [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ "$(stat -c '%u:%a' "$ROOT")" = 0:755 ] || { fail 'Expected root-owned mode 0755 /srv/nas'; return 1; }
+    mkdir -p "$RUN/mounts" "$RUN/disabled" || return 1
+    exec 9>"$RUN/lock" || return 1
+    if [ "$action" = _stop ]; then flock -w 60 9; else flock -n 9; fi || { fail 'Another operation in progress'; return 1; }
+    case $action in
+        list|status) report "$action"; return;;
+        _start) rm -f "$RUN/disabled/"*; sleep "$startup_wait"; scan || log 'Startup completed with errors'; return 0;;
+        _stop) stop_all; return;;
+    esac
+    systemctl is-active --quiet nas-usb.service || { fail 'Start nas-usb.service first'; return 1; }
+    [ "$action" != rescan ] || { scan; return; }
+    target=$1; requested_mode=${2:-}; kind=volume
+    case $action in enable|disable|standby|wake|power) kind=disk;; esac
+    selected=$(resolve "$target" "$kind") || return 1
+    set -- $selected; d=$1; seq=$2; n=$3
+    verify "$d" "$seq" "$n" || return 1
+    flag=$RUN/disabled/$d.$seq
+    case $action in
+        enable) rm -f "$flag" && activate_disk "$d" "$seq";;
+        disable) deactivate_disk "$d" "$seq" && : > "$flag";;
+        mount) [ ! -f "$flag" ] || { fail 'Disk disabled; enable it first'; return 1; }; mount_volume "$d" "$seq" "$n" ro;;
+        unmount) unmount_volume "$d" "$seq" "$n";;
+        remount) if [ "$n" = "$d" ]; then vs=$(volumes "$d" "$seq") || return 1; else vs=$n; fi
+            [ -n "$vs" ] || return 1
+            for v in $vs; do p=$(mounts "$v") && owned "$d" "$seq" "$v" "$p" || { fail "Not mounted by nas-usb: $v"; return 1; }; done
+            rc=0; for v in $vs; do change_volume "$d" "$seq" "$v" "$requested_mode" || rc=1; done; return "$rc";;
+        standby) standby_disk "$d" "$seq";;
+        wake) run dd "if=/dev/$d" of=/dev/null bs=4096 count=1 iflag=direct;;
+        power) run hdparm -C "/dev/$d";;
+    esac
+}
+main "$@"
