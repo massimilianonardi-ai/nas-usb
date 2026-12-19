@@ -384,5 +384,66 @@ reserved_usb() {
     ! main enable /dev/sdz && ! main enable usb:2-1.2 && [ ! -e "$T/hcase/activated" ]
 }
 check 'peer alias does not bypass hard-sleep identity check' reserved_usb
+# 0.3.2: explicit recovery, not an alternative to identity-checked wake.
+release_empty() {
+    enter_hard || return 1; cli_fixture; : > "$T/hcase/commands"
+    main release usb:1-1.2 && [ ! -e "$old_record" ] &&
+    [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 00 ] &&
+    [ "$(wc -l < "$T/hcase/commands")" -eq 2 ] && ! grep -Eq '^hdparm|^mount|^umount' "$T/hcase/commands" && [ ! -e "$T/hcase/activated" ]
+}
+check 'release empty reserved port enables both sides without mounting or ATA I/O' release_empty
+release_replacement() {
+    recover_mismatch || return 1; cli_fixture; : > "$T/hcase/commands"
+    main release usb:2-1.2 && [ ! -e "$old_record" ] && [ ! -s "$T/hcase/commands" ] && [ ! -e "$T/hcase/activated" ] &&
+    [ "$(resolve_usb usb:1-1.2)" = 'sdz 42 sdz' ] && main rescan && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ]
+}
+check 'release mismatch via peer allows subsequent explicit rescan' release_replacement
+release_failed_port() {
+    enter_hard || return 1; cli_fixture; FAIL_PORT=$p2:0
+    ! main release usb:1-1.2 && [ -d "$old_record" ] && [ "$(cat "$p3/disable")" = 0 ] && [ "$(cat "$p2/disable")" = 1 ] &&
+    FAIL_PORT= && main release usb:1-1.2 && [ ! -e "$old_record" ]
+}
+check 'partial release failure retains reservation for retry' release_failed_port
+release_bad_topology() {
+    enter_hard || return 1; cli_fixture; rm -f "$p3/peer"; : > "$T/hcase/commands"
+    ! main release usb:1-1.2 && [ -d "$old_record" ] && [ ! -s "$T/hcase/commands" ]
+}
+check 'release refuses changed peer topology before writes' release_bad_topology
+release_unknown() {
+    hard_fixture; cli_fixture
+    ! main release usb:1-1.2 && ! main release /dev/sda && ! main release && [ ! -s "$T/hcase/commands" ]
+}
+check 'release rejects unreserved or invalid targets' release_unknown
+release_inactive() {
+    enter_hard || return 1; cli_fixture; systemctl() { return 1; }
+    main release usb:1-1.2 && [ ! -e "$old_record" ]
+}
+check 'release works while service is stopped' release_inactive
+release_isolation() {
+    nested_port || return 1; cli_fixture
+    hard_disable sda 41 && main release usb:1-1.2 && [ -e "$SYS/class/block/sdc" ] && [ "$(cat "$np/disable")" = 0 ]
+}
+check 'release leaves other disks and ports untouched' release_isolation
+stale_cleanup() {
+    hard_fixture; cli_fixture
+    mkdir -p "$ROOT/old" "$ROOT/nested"; chmod 000 "$ROOT/old"
+    : > "$RUN/mounts/old"; : > "$RUN/mounts/nested"; : > "$RUN/disabled/sda.41"; : > "$RUN/disabled/sda.40"; : > "$RUN/disabled/sdz.9"
+    mkdir -p "$old_record"
+    printf '11 1 8:2 / %s/nested/sub ro - ext4 /dev/other ro\n' "$ROOT" >> "$MI"
+    main release --stale && [ -f "$RUN/mounts/film" ] && [ -f "$RUN/mounts/nested" ] && [ ! -e "$RUN/mounts/old" ] &&
+    [ -d "$ROOT/old" ] && [ -f "$RUN/disabled/sda.41" ] && [ ! -e "$RUN/disabled/sda.40" ] && [ ! -e "$RUN/disabled/sdz.9" ] && [ -d "$old_record" ] && [ ! -s "$T/hcase/commands" ]
+}
+check 'stale cleanup preserves mounts, nested mounts, live flags, directories and reservations' stale_cleanup
+stale_missing_mountinfo() {
+    hard_fixture; cli_fixture; rm -f "$MI"
+    ! main release --stale && [ -f "$RUN/mounts/film" ]
+}
+check 'stale cleanup fails closed with missing mountinfo' stale_missing_mountinfo
+stale_reused_name() {
+    hard_fixture; cli_fixture; printf '1 0 0:1 / / rw - rootfs rootfs rw\n' > "$MI"
+    record sda 40 sda1 > "$RUN/mounts/film"; probe() { case $2 in LABEL) echo film;; UUID) echo uuid-1;; esac; }
+    [ "$(choose_path sda 41 sda1)" = "$ROOT/film--uuid-1" ] && main release --stale && [ "$(choose_path sda 41 sda1)" = "$ROOT/film" ]
+}
+check 'stale mount ownership cleanup restores original label path' stale_reused_name
 printf '%s passed, %s failed\n' "$pass" "$fail_count"
 [ "$fail_count" = 0 ]
