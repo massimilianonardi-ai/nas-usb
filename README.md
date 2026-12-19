@@ -1,4 +1,4 @@
-# NAS-USB 0.3.0 — implementazione POSIX shell
+# NAS-USB 0.3.1 — implementazione POSIX shell
 
 Sostituisce integralmente la versione Python 0.1.0. Il programma, l'installer e i test sono script `#!/bin/sh` con sintassi POSIX; nessuna dipendenza da Python, Bash, jq, librerie aggiuntive o interpreti applicativi. Gli strumenti Linux usati (systemd, udev, sysfs, util-linux, GNU coreutils, hdparm) sono volutamente specifici della piattaforma. Non è un software portabile su altri kernel.
 
@@ -44,10 +44,10 @@ Indirizzo PCI esemplificativo: usare quello visto **nel guest**. `controllers` m
 | `mount PARTITION`, `unmount PARTITION` | Mount RO o unmount di un singolo filesystem |
 | `remount TARGET ro`, `remount TARGET rw` | Unmount e nuovo mount con tentativo di ripristino in caso di errore |
 | `standby DISK` | hdparm -y solo dopo verifica che nessun filesystem del disco sia montato o in uso come swap/holder |
-| `wake TARGET` | Eventuale riconnessione USB verificata, lettura diretta di un blocco, senza mount; conserva disabled |
+| `wake TARGET` | Eventuale riconnessione USB verificata, lettura diretta del settore 0 tramite hdparm, senza mount; conserva disabled |
 | `power TARGET` | hdparm -C anche a servizio fermo; per hard sleep mostra lo stato USB e ATA sconosciuto |
 
-Target: nome kernel, `/dev/sdX`, `/dev/sdX1` oppure UUID/label univoca (nomi che sembrano nomi kernel sono riservati a questi ultimi). Per UUID/label si leggono le proprietà in cache udev; se non disponibili usare il nome kernel. Per un disco in hard sleep usare il target `usb:9-1.3` (esempio), stampato da `disable --hard` e `list`. Non utilizzare un vecchio nome `/dev/sdX` dopo la disconnessione. Le modalità RW e lo stato soft-disabled non persistono oltre il riavvio del servizio. Le prenotazioni delle porte hard sleep persistono nello stesso boot anche dopo stop/start del servizio; non sono persistenti tra riavvii di Ubuntu. Rescan può rimontare una partizione smontata manualmente. Remount di un disco opera su tutte le partizioni supportate già montate, non è atomico. Non è previsto hotplug automatico; `rescan` è esplicito.
+Target: nome kernel, `/dev/sdX`, `/dev/sdX1` oppure UUID/label univoca (nomi che sembrano nomi kernel sono riservati a questi ultimi). Per UUID/label si leggono le proprietà in cache udev; se non disponibili usare il nome kernel. Per i comandi su disco (anche `remount` del disco intero) usare anche `usb:9-1.3` (esempio), stampato da `disable --hard` e `list`, sia a disco connesso sia in hard sleep. Il peer reciproco è accettato quando identificabile senza ambiguità. Un target USB indica una posizione, non l’identità permanente del disco: la verifica dell’identità in hard sleep resta obbligatoria. Per `mount`/`unmount` usare invece un target di volume. Non utilizzare un vecchio nome `/dev/sdX` dopo la disconnessione. Le modalità RW e lo stato soft-disabled non persistono oltre il riavvio del servizio. Le prenotazioni delle porte hard sleep persistono nello stesso boot anche dopo stop/start del servizio; non sono persistenti tra riavvii di Ubuntu. Rescan può rimontare una partizione smontata manualmente. Remount di un disco opera su tutte le partizioni supportate già montate, non è atomico. Non è previsto hotplug automatico; `rescan` è esplicito.
 
 ## Mount e arresto
 
@@ -140,6 +140,12 @@ sudo nas-usb wake usb:9-1.3
 sudo nas-usb list
 ```
 
-Dopo `wake` il disco è connesso e risvegliato, ma smontato e disabled. Annotare il nuovo nome kernel prima di `enable` o `disable`. Provare poi un secondo ciclo hard sleep con `enable usb:9-1.3` al posto di `wake`: deve montare nuovamente in RO. Testare anche la porta USB3, un hub in cascata, due dischi contemporaneamente, un filesystem occupato, e lo shutdown ordinato da Proxmox con un disco in hard sleep. Non abilitare lo startup automatico fino al collaudo di systemd e dell'intero ciclo di alimentazione. Non integrare Samba e Jellyfin prima di aver completato queste verifiche.
+Dopo `wake` il disco è connesso e risvegliato, ma smontato e disabled. È possibile riutilizzare lo stesso target USB per `enable` o `disable`, anche se cambia il nome kernel. Provare poi un secondo ciclo hard sleep con `enable usb:9-1.3` al posto di `wake`: deve montare nuovamente in RO. Testare anche la porta USB3, un hub in cascata, due dischi contemporaneamente, un filesystem occupato, e lo shutdown ordinato da Proxmox con un disco in hard sleep. Non abilitare lo startup automatico fino al collaudo di systemd e dell'intero ciclo di alimentazione. Non integrare Samba e Jellyfin prima di aver completato queste verifiche.
 
 La 0.3.0 non aggiunge dipendenze runtime né modifica il file di unità systemd. Il codice applicativo, l'installer e i test rimangono in POSIX shell. Le prove hardware del meccanismo sysfs sono state effettuate manualmente con il WD USB2 sulla VM; i nuovi comandi integrati non sono ancora collaudati su hardware reale.
+
+## Correzioni 0.3.1
+
+- `wake` usa `hdparm --read-sector 0` (sola lettura, output del settore scartato), al posto di `dd iflag=direct`, che falliva con uutils coreutils 0.10.0 sulla VM. Il comando hdparm è stato verificato manualmente sul WD USB2: standby → active/idle, exit status 0. Un bridge che non supporta la lettura restituisce errore; nessun mount implicito e nessun fallback alla cache.
+- Gli identificativi `usb:` funzionano anche a disco connesso, compreso il peer reciproco e non ambiguo. Dopo un `wake` riuscito o una lettura fallita dopo la riconnessione, `enable usb:...` può essere invocato senza conoscere il nuovo nome kernel. Se la riconnessione o la verifica di identità fallisce, la prenotazione resta attiva.
+- Nessuna modifica a configurazione, installer, unità systemd o dipendenze. I comandi integrati della 0.3.1 e i bridge diversi dal WD USB2 richiedono ancora collaudo hardware.

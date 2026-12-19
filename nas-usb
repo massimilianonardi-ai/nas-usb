@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.3.0
+VERSION=0.3.1
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -311,11 +311,47 @@ hard_record_for_disk() (
     done
     exit 1
 )
+# Convert an external hub port name into its USB device location.
+port_key() (
+    name=${1##*/}
+    case $name in *-port[0-9]*) printf '%s.%s\n' "${name%-port*}" "${name##*-port}";; *) exit 1;; esac
+)
 hard_lookup() (
     case $1 in usb:*) key=${1#usb:};; *) exit 1;; esac
     case $key in ''|*[!0-9.-]*) exit 1;; esac
-    [ -d "$RUN/hard/$key" ] || exit 1
-    printf '%s\n' "$RUN/hard/$key"
+    result= count=0
+    for r in "$RUN/hard/"*; do
+        [ -d "$r" ] || continue
+        peer=$(cat "$r/peer") || exit 2
+        alias=$(port_key "$peer") || alias=
+        [ "$key" = "${r##*/}" ] || [ "$key" = "$alias" ] || continue
+        result=$r; count=$((count+1))
+    done
+    [ "$count" -gt 0 ] || exit 1
+    [ "$count" = 1 ] || { fail "Ambiguous reserved USB target: $1"; exit 2; }
+    printf '%s\n' "$result"
+)
+# A connected USB location identifies a disk on the current controller,
+# not a persistent disk identity. Accept its reciprocal companion too.
+resolve_usb() (
+    key=${1#usb:}
+    case $key in ''|*[!0-9.-]*) exit 1;; esac
+    snapshot=$(disks "$controller") || exit 1
+    result= count=0
+    while read -r d seq pci; do
+        [ -n "$d" ] || continue
+        u=$(usb_device "$d") || continue
+        alias=
+        if p=$(port_for_disk "$d") && peer=$(peer_port "$p"); then
+            alias=$(port_key "$peer") || alias=
+        fi
+        [ "$key" = "${u##*/}" ] || [ "$key" = "$alias" ] || continue
+        result="$d $seq $d"; count=$((count+1))
+    done <<END
+$snapshot
+END
+    [ "$count" = 1 ] || { fail "Unknown or ambiguous USB disk: $1"; exit 1; }
+    printf '%s\n' "$result"
 )
 port_set() {
     valid_port "$1" || { fail "Unsafe USB port: $1"; return 1; }
@@ -472,6 +508,7 @@ report() (
         ! hard_record_for_disk "$d" >/dev/null || state=reserved
         if [ "$1" = status ] && ! systemctl is-active --quiet nas-usb.service; then state=service-inactive; fi
         printf '%s (%s, diskseq=%s) %s\n' "/dev/$d" "$pci" "$seq" "$state"
+        if u=$(usb_device "$d"); then printf '  usb:%s\n' "${u##*/}"; fi
         ns=$(nodes "$d") || continue
         for n in $ns; do
             path=$(mounts "$n") || continue
@@ -539,12 +576,17 @@ main() {
     case $action in enable|disable|standby|wake|power) kind=disk;; esac
     case $target in
         usb:*)
-            r=$(hard_lookup "$target") || { fail "Unknown hard-sleep target: $target"; return 1; }
-            case $action in
-                power) printf '%s: %s; ATA state unknown\n' "$target" "$(hard_state "$r")"; return;;
-                enable|wake) selected=$(hard_reconnect "$r") || return 1;;
-                *) fail 'Use enable or wake for reserved USB ports'; return 1;;
-            esac;;
+            case $action in mount|unmount) fail 'USB targets identify disks, not partitions'; return 1;; esac
+            if r=$(hard_lookup "$target"); then
+                case $action in
+                    power) printf '%s: %s; ATA state unknown\n' "$target" "$(hard_state "$r")"; return;;
+                    enable|wake) selected=$(hard_reconnect "$r") || return 1;;
+                    *) fail 'Use enable or wake for reserved USB ports'; return 1;;
+                esac
+            else
+                [ "$?" = 1 ] || return 1
+                selected=$(resolve_usb "$target") || return 1
+            fi;;
         *) selected=$(resolve "$target" "$kind") || return 1;;
     esac
     set -- $selected; d=$1; seq=$2; n=$3
@@ -561,7 +603,7 @@ main() {
             for v in $vs; do p=$(mounts "$v") && owned "$d" "$seq" "$v" "$p" || { fail "Not mounted by nas-usb: $v"; return 1; }; done
             rc=0; for v in $vs; do change_volume "$d" "$seq" "$v" "$requested_mode" || rc=1; done; return "$rc";;
         standby) standby_disk "$d" "$seq";;
-        wake) run dd "if=/dev/$d" of=/dev/null bs=4096 count=1 iflag=direct;;
+        wake) run hdparm --read-sector 0 "/dev/$d" >/dev/null;;
         power) run hdparm -C "/dev/$d";;
     esac
 }

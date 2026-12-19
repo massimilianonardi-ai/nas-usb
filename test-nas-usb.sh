@@ -190,6 +190,7 @@ run() {
     printf '%s\n' "$*" >> "$T/hcase/commands"
     case $1 in
         umount) [ "${FAIL_UNMOUNT:-no}" = no ] || return 1; : > "$MI";;
+        hdparm) if [ "$2" = --read-sector ]; then [ "${FAIL_WAKE:-no}" = no ] || return 1; fi;;
         sh)
             # port_set invokes sh -c script sh port value. Never access a real port.
             [ "$#" = 6 ] || return 1
@@ -323,7 +324,7 @@ check 'status displays inactive service' status_stopped
 wake_cli() {
     enter_hard || return 1; RECONNECT=yes
     id() { echo 0; }; config() { :; }; stat() { echo 0:755; }; systemctl() { return 0; }
-    main wake usb:1-1.2 && grep -q '^dd if=/dev/sdz ' "$T/hcase/commands" && [ -f "$RUN/disabled/sdz.42" ] && [ ! -s "$MI" ]
+    main wake usb:1-1.2 && grep -q '^hdparm --read-sector 0 /dev/sdz$' "$T/hcase/commands" && [ -f "$RUN/disabled/sdz.42" ] && [ ! -s "$MI" ]
 }
 check 'wake reconnects without mounting and keeps soft disable' wake_cli
 enable_cli() {
@@ -333,5 +334,55 @@ enable_cli() {
     main enable usb:1-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] && [ ! -f "$RUN/disabled/sdz.42" ]
 }
 check 'enable reconnects and activates the verified generation' enable_cli
+cli_fixture() {
+    id() { echo 0; }; config() { :; }; stat() { echo 0:755; }; systemctl() { return 0; }
+    activate_disk() { printf '%s %s\n' "$1" "$2" > "$T/hcase/activated"; }
+}
+connected_usb() {
+    hard_fixture; cli_fixture
+    [ "$(resolve_usb usb:1-1.2)" = 'sda 41 sda' ] && [ "$(resolve_usb usb:2-1.2)" = 'sda 41 sda' ] &&
+    main power usb:1-1.2 && grep -q '^hdparm -C /dev/sda$' "$T/hcase/commands" &&
+    main wake usb:1-1.2 && grep -q '^hdparm --read-sector 0 /dev/sda$' "$T/hcase/commands"
+}
+check 'connected USB target and reciprocal peer resolve to same disk' connected_usb
+usb_after_wake() {
+    enter_hard || return 1; cli_fixture; RECONNECT=yes
+    main wake usb:1-1.2 && [ -f "$RUN/disabled/sdz.42" ] && [ ! -s "$MI" ] &&
+    main enable usb:1-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] && [ ! -f "$RUN/disabled/sdz.42" ]
+}
+check 'same USB target works for wake then enable' usb_after_wake
+usb_peer_after_wake() {
+    enter_hard || return 1; cli_fixture; RECONNECT=superspeed
+    main wake usb:1-1.2 && [ "$(resolve_usb usb:1-1.2)" = 'sdz 42 sdz' ] &&
+    main enable usb:1-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ]
+}
+check 'original USB target still works after peer reconnection' usb_peer_after_wake
+hard_peer_target() {
+    enter_hard || return 1; cli_fixture; RECONNECT=yes
+    [ "$(hard_lookup usb:2-1.2)" = "$old_record" ] && main wake usb:2-1.2 && [ -f "$RUN/disabled/sdz.42" ]
+}
+check 'hard-sleep target accepts peer alias' hard_peer_target
+wake_error() {
+    enter_hard || return 1; cli_fixture; RECONNECT=yes; FAIL_WAKE=yes
+    ! main wake usb:1-1.2 && [ -f "$RUN/disabled/sdz.42" ] && [ ! -s "$MI" ] &&
+    [ ! -e "$T/hcase/activated" ] && main enable usb:1-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ]
+}
+check 'failed read returns error and leaves connected disk disabled' wake_error
+unknown_usb() {
+    hard_fixture; cli_fixture
+    ! main wake usb:1-1.99 && ! main mount usb:1-1.2 && [ ! -s "$T/hcase/commands" ]
+}
+check 'unknown USB target and USB partition operations refused' unknown_usb
+ambiguous_usb() {
+    hard_fixture; cli_fixture
+    attach_disk sdc 51 "$h3" 2-1.2 "$p3" serial-2
+    ! main wake usb:1-1.2 && [ ! -s "$T/hcase/commands" ]
+}
+check 'ambiguous physical port target rejected without I/O' ambiguous_usb
+reserved_usb() {
+    recover_mismatch || return 1; cli_fixture
+    ! main enable /dev/sdz && ! main enable usb:2-1.2 && [ ! -e "$T/hcase/activated" ]
+}
+check 'peer alias does not bypass hard-sleep identity check' reserved_usb
 printf '%s passed, %s failed\n' "$pass" "$fail_count"
 [ "$fail_count" = 0 ]
