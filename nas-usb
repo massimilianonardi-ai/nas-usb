@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.2.1
+VERSION=0.3.0
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -19,7 +19,7 @@ number() { case $1 in ''|*[!0-9]*|0[0-9]*) return 1;; esac; [ "${#1}" -le 10 ]; 
 pci_name() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$'; }
 timer() { case $1 in 30|60|90|120) echo "$((240+$1/30))";; *) number "$1" && [ "$1" -le 20 ] && echo "$(($1*12))";; esac; }
 config() {
-    controller= startup_wait=15 standby_minutes=30 gid=0
+    controller= startup_wait=15 standby_minutes=30 gid=0 wake_timeout=30
     [ -f "$CONF" ] || { fail "Missing $CONF"; return 1; }
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in ''|'#'*) continue;; esac
@@ -28,12 +28,13 @@ config() {
             startup_wait=*) startup_wait=${line#*=};;
             standby_minutes=*) standby_minutes=${line#*=};;
             gid=*) gid=${line#*=};;
+            wake_timeout=*) wake_timeout=${line#*=};;
             *) fail "Unknown configuration entry: $line"; return 1;;
         esac
     done < "$CONF"
     pci_name "$controller" && [ -r "$SYS/bus/pci/devices/$controller/class" ] &&
         case $(cat "$SYS/bus/pci/devices/$controller/class") in 0x0c03*) true;; *) false;; esac || { fail 'Configure a valid USB PCI controller in the guest'; return 1; }
-    number "$startup_wait" && [ "$startup_wait" -le 60 ] && number "$gid" && [ "$gid" -le 2147483647 ] && timer "$standby_minutes" >/dev/null || { fail 'Invalid configuration values'; return 1; }
+    number "$wake_timeout" && [ "$wake_timeout" -ge 1 ] && [ "$wake_timeout" -le 300 ] && number "$startup_wait" && [ "$startup_wait" -le 60 ] && number "$gid" && [ "$gid" -le 2147483647 ] && timer "$standby_minutes" >/dev/null || { fail 'Invalid configuration values'; return 1; }
 }
 # Output nearest PCI ancestor only if an external USB hub is an ancestor.
 scope() (
@@ -233,6 +234,204 @@ change_volume() (
         exit 1
     fi
 )
+# Resolve the USB device ancestor, not the USB interface or SCSI target.
+usb_device() (
+    p=$(readlink -e "$SYS/class/block/$1") || exit 1
+    while [ "$p" != / ]; do
+        if [ -r "$p/idVendor" ] && [ -r "$p/idProduct" ] && [ -r "$p/bDeviceClass" ]; then
+            [ "$(scope "$1")" = "$controller" ] || exit 1
+            printf '%s\n' "$p"; exit 0
+        fi
+        p=${p%/*}; [ -n "$p" ] || p=/
+    done
+    exit 1
+)
+# Port paths are resolved through the device's actual parent hub and kernel
+# peer link. Refuse root ports, cascade ports, foreign controllers or bad peers.
+valid_port() (
+    p=$(readlink -e "$1") && [ "$p" = "$1" ] || exit 1
+    pci=$(readlink -e "$SYS/bus/pci/devices/$controller") || exit 1
+    case $p in "$pci"/usb*/*) :;; *) exit 1;; esac
+    h=${p%/*}; h=${h%/*}; name=${h##*/}
+    [ "$(cat "$h/bDeviceClass" 2>/dev/null)" = 09 ] || exit 1
+    case $name in [0-9]*-[0-9]*) :;; *) exit 1;; esac
+    case ${p##*/} in "$name"-port[0-9]*) :;; *) exit 1;; esac
+    [ -r "$p/disable" ] && [ -w "$p/disable" ] || exit 1
+    if [ -e "$p/device" ]; then
+        [ "$(cat "$p/device/bDeviceClass" 2>/dev/null)" != 09 ] || exit 1
+    fi
+)
+disk_port_path() (
+    u=$(usb_device "$1") || exit 1
+    h=${u%/*}; name=${h##*/}; port=${u##*.}
+    case ${u##*/} in *.*) :;; *) port=${u##*-};; esac
+    number "$port" && [ "$port" -gt 0 ] || exit 1
+    printf '%s\n' "$h/$name:1.0/$name-port$port"
+)
+port_for_disk() (
+    u=$(usb_device "$1") || exit 1
+    p=$(disk_port_path "$1") || exit 1
+    valid_port "$p" && [ "$(readlink -e "$p/device")" = "$u" ] || exit 1
+    printf '%s\n' "$p"
+)
+peer_port() (
+    if [ ! -L "$1/peer" ]; then return 0; fi
+    p=$(readlink -e "$1/peer") || exit 1
+    valid_port "$p" && [ "$p" != "$1" ] && [ "$(readlink -e "$p/peer")" = "$1" ] || exit 1
+    printf '%s\n' "$p"
+)
+# Stable identity for this session: USB address/serial + disk geometry and
+# cached filesystem UUIDs (never probe a sleeping disk merely for inventory).
+fingerprint() (
+    verify "$1" "$2" "$1" || exit 1
+    u=$(usb_device "$1") || exit 1
+    b=$SYS/class/block/$1
+    for f in idVendor idProduct serial; do printf '%s=' "$f"; cat "$u/$f" 2>/dev/null || printf '\n'; done
+    printf 'size='; cat "$b/size" || exit 1
+    for f in vendor model; do printf '%s=' "$f"; cat "$b/device/$f" 2>/dev/null || printf '\n'; done
+    ns=$(nodes "$1") || exit 1
+    for n in $ns; do
+        verify "$1" "$2" "$n" || exit 1
+        # udev properties are cached. Require successful lookup, not just enumeration.
+        info=$(udevadm info --query=property --path="$SYS/class/block/$n") || exit 1
+        part=$(cat "$SYS/class/block/$n/partition" 2>/dev/null || echo disk)
+        size=$(cat "$SYS/class/block/$n/size") || exit 1
+        printf 'part=%s size=%s\n' "$part" "$size"
+        printf '%s\n' "$info" | grep -E '^ID_(FS_UUID|PART_ENTRY_UUID)=' | sort
+    done
+)
+# Find any reserved port that currently owns a connected disk. Never match
+# a remembered /dev/sdX: kernel names and diskseq change on enumeration.
+hard_record_for_disk() (
+    p=$(disk_port_path "$1") || exit 1
+    for r in "$RUN/hard/"*; do
+        [ -d "$r" ] || continue
+        [ "$p" = "$(cat "$r/port")" ] || [ "$p" = "$(cat "$r/peer")" ] || continue
+        printf '%s\n' "$r"; exit 0
+    done
+    exit 1
+)
+hard_lookup() (
+    case $1 in usb:*) key=${1#usb:};; *) exit 1;; esac
+    case $key in ''|*[!0-9.-]*) exit 1;; esac
+    [ -d "$RUN/hard/$key" ] || exit 1
+    printf '%s\n' "$RUN/hard/$key"
+)
+port_set() {
+    valid_port "$1" || { fail "Unsafe USB port: $1"; return 1; }
+    [ "$(cat "$1/disable")" != "$2" ] || return 0
+    run sh -c 'printf "%s\n" "$2" > "$1/disable"' sh "$1" "$2" && [ "$(cat "$1/disable")" = "$2" ]
+}
+# Poll the actual disappearance/reappearance, not merely the udev queue.
+wait_gone() (
+    i=0
+    while [ "$i" -lt "$wake_timeout" ]; do
+        [ ! -e "$1/device" ] && { [ -z "$2" ] || [ ! -e "$2/device" ]; } && exit 0
+        sleep 1; i=$((i+1))
+    done
+    fail 'USB device did not disappear'
+)
+hard_disable() (
+    d=$1; seq=$2
+    verify "$d" "$seq" "$d" || exit 1
+    p=$(port_for_disk "$d") || { fail 'No controllable external USB port'; exit 1; }
+    peer=$(peer_port "$p") || { fail 'Invalid USB peer'; exit 1; }
+    u=$(usb_device "$d") || exit 1
+    # Do not disconnect a composite device or a shared multi-LUN bridge.
+    count=0
+    for i in "$u"/*:*/bInterfaceClass; do
+        [ -f "$i" ] || continue
+        [ "$(cat "$i")" = 08 ] || { fail 'USB composite device is not supported'; exit 1; }
+        count=$((count+1))
+    done
+    [ "$count" = 1 ] || { fail 'Expected exactly one storage interface'; exit 1; }
+    for b in "$SYS"/class/block/*; do
+        [ -d "$b" ] || continue
+        [ ! -f "$b/partition" ] || continue
+        [ "${b##*/}" != "$d" ] || continue
+        bp=$(readlink -e "$b") || continue
+        case $bp in "$u"/*) fail 'USB device contains multiple block disks'; exit 1;; esac
+    done
+    [ -z "$peer" ] || [ ! -e "$peer/device" ] || { fail 'Peer port occupied'; exit 1; }
+    [ "$(cat "$p/disable")" = 0 ] && { [ -z "$peer" ] || [ "$(cat "$peer/disable")" = 0 ]; } || { fail 'Unexpected disabled port'; exit 1; }
+    key=${u##*/}; case $key in ''|*[!0-9.-]*) exit 1;; esac
+    [ ! -e "$RUN/hard/$key" ] && ! hard_record_for_disk "$d" >/dev/null || { fail 'Port already reserved'; exit 1; }
+    tmp=$(mktemp -d "$RUN/.hard.XXXXXX") || exit 1
+    trap 'rm -rf "$tmp"' 0
+    fingerprint "$d" "$seq" > "$tmp/identity" || exit 1
+    # Without a serial or filesystem/partition UUID there is no useful
+    # identity check after reconnect; do not enter hard sleep.
+    grep -Eq '^(serial=.+|ID_(FS_UUID|PART_ENTRY_UUID)=.+)' "$tmp/identity" || { fail 'No stable disk identifier'; exit 1; }
+    printf '%s\n' "$p" > "$tmp/port" && printf '%s\n' "$peer" > "$tmp/peer" && printf '%s\n' "$d" > "$tmp/name" || exit 1
+    deactivate_disk "$d" "$seq" || exit 1
+    : > "$RUN/disabled/$d.$seq" || exit 1
+    verify "$d" "$seq" "$d" && [ "$(port_for_disk "$d")" = "$p" ] || exit 1
+    # Save the recovery record before touching either port. Keep it even if
+    # the second write fails, so a failed transition remains recoverable.
+    mv "$tmp" "$RUN/hard/$key" || exit 1
+    # Disable the empty companion first to avoid a SuperSpeed device
+    # falling back to USB 2 while the occupied port is being disabled.
+    if [ -n "$peer" ]; then
+        [ ! -e "$peer/device" ] || { fail "Peer became occupied; recovery required: usb:$key"; exit 1; }
+        port_set "$peer" 1 || { fail "Partial hard sleep: usb:$key; use wake/enable to recover"; exit 1; }
+    fi
+    if [ -e "$p/device" ]; then
+        verify "$d" "$seq" "$d" && [ "$(port_for_disk "$d")" = "$p" ] || { fail 'Device changed during port disable'; exit 1; }
+    fi
+    port_set "$p" 1 || { fail "Partial hard sleep: usb:$key; use wake/enable to recover"; exit 1; }
+    wait_gone "$p" "$peer" || exit 1
+    [ "$(cat "$SYS/class/block/$d/diskseq" 2>/dev/null)" != "$seq" ] || { fail "Block device still present: $d"; exit 1; }
+    log "Hard sleep: usb:$key"
+)
+hard_state() (
+    p=$(cat "$1/port") && peer=$(cat "$1/peer") || exit 1
+    valid_port "$p" && { [ -z "$peer" ] || valid_port "$peer"; } || { echo unavailable; exit; }
+    if [ "$(cat "$p/disable")" = 1 ] && [ ! -e "$p/device" ] && { [ -z "$peer" ] || { [ "$(cat "$peer/disable")" = 1 ] && [ ! -e "$peer/device" ]; }; }; then echo hard-sleep; else echo recovery-required; fi
+)
+hard_reconnect() (
+    r=$1
+    p=$(cat "$r/port") && peer=$(cat "$r/peer") || exit 1
+    valid_port "$p" && [ "$(peer_port "$p")" = "$peer" ] || { fail 'USB topology changed; inspect reserved ports'; exit 1; }
+    # Enable the SuperSpeed side first if known, to avoid USB2 fallback.
+    h=${p%/*}; h=${h%/*}
+    if [ -n "$peer" ] && awk '($1+0)>=5000 {ok=1} END{exit !ok}' "$h/speed" 2>/dev/null; then
+        port_set "$p" 0 && port_set "$peer" 0 || exit 1
+    else
+        if [ -n "$peer" ]; then port_set "$peer" 0 || exit 1; fi
+        port_set "$p" 0 || exit 1
+    fi
+    i=0
+    while [ "$i" -lt "$wake_timeout" ]; do
+        snapshot=$(disks "$controller") || exit 1
+        candidate= count=0
+        while read -r d seq pci; do
+            [ -n "$d" ] || continue
+            q=$(port_for_disk "$d") || continue
+            [ "$q" = "$p" ] || [ "$q" = "$peer" ] || continue
+            candidate="$d $seq"; count=$((count+1))
+        done <<END
+$snapshot
+END
+        if [ "$count" = 1 ]; then
+            set -- $candidate
+            if fp=$(fingerprint "$1" "$2") && [ "$fp" = "$(cat "$r/identity")" ]; then
+                : > "$RUN/disabled/$1.$2" || exit 1
+                rm -rf "$r" || exit 1
+                printf '%s %s %s\n' "$1" "$2" "$1"; exit 0
+            fi
+        fi
+        sleep 1; i=$((i+1))
+    done
+    fail 'USB reconnect timed out or disk identity differs; reservation retained, no mount performed'
+)
+report_hard() (
+    for r in "$RUN/hard/"*; do
+        [ -d "$r" ] || continue
+        printf 'usb:%s (%s; last /dev/%s) %s\n' "${r##*/}" "$controller" "$(cat "$r/name")" "$(hard_state "$r")"
+        sed -n '/^serial=/s/^/  /p; /^ID_FS_UUID=/s/^/  /p' "$r/identity"
+    done
+)
+
 scan() (
     run udevadm settle --timeout=20 || log 'udev settle failed'
     snapshot=$(disks "$controller") || exit 1
@@ -240,6 +439,7 @@ scan() (
     while read -r d seq pci; do
         [ -n "$d" ] || continue
         [ ! -f "$RUN/disabled/$d.$seq" ] || continue
+        ! hard_record_for_disk "$d" >/dev/null || continue
         activate_disk "$d" "$seq" || rc=1
     done <<END
 $snapshot
@@ -251,6 +451,9 @@ stop_all() (
     rc=0
     while read -r d seq pci; do
         [ -n "$d" ] || continue
+        if hard_record_for_disk "$d" >/dev/null; then
+            log "Reserved USB port still connected: $d; leaving it untouched"; rc=1; continue
+        fi
         deactivate_disk "$d" "$seq" || { log "Cleanup failed: $d"; rc=1; }
     done <<END
 $snapshot
@@ -266,6 +469,8 @@ report() (
     while read -r d seq pci; do
         [ -n "$d" ] || continue
         state=enabled; [ ! -f "$RUN/disabled/$d.$seq" ] || state=disabled
+        ! hard_record_for_disk "$d" >/dev/null || state=reserved
+        if [ "$1" = status ] && ! systemctl is-active --quiet nas-usb.service; then state=service-inactive; fi
         printf '%s (%s, diskseq=%s) %s\n' "/dev/$d" "$pci" "$seq" "$state"
         ns=$(nodes "$d") || continue
         for n in $ns; do
@@ -281,6 +486,7 @@ report() (
     done <<END
 $snapshot
 END
+    report_hard
 )
 resolve() (
     snapshot=$(disks "$controller") || exit 1
@@ -293,8 +499,9 @@ resolve() (
                 case $1 in /dev/*) continue;; esac
                 if printf '%s\n' "$1" | grep -Eq '^sd[a-z]+[0-9]*$'; then continue; fi
                 verify "$d" "$seq" "$n" || continue
-                u=$(probe "$n" UUID 2>/dev/null) || u=
-                l=$(probe "$n" LABEL 2>/dev/null) || l=
+                props=$(udevadm info --query=property --path="$SYS/class/block/$n" 2>/dev/null) || continue
+                u=$(printf '%s\n' "$props" | sed -n 's/^ID_FS_UUID=//p')
+                l=$(printf '%s\n' "$props" | sed -n 's/^ID_FS_LABEL=//p')
                 [ "$1" = "$u" ] || [ "$1" = "$l" ] || continue
             fi
             result="$d $seq $n"; count=$((count+1))
@@ -305,37 +512,48 @@ END
     [ "$count" = 1 ] || { fail "Unknown or ambiguous managed target: $1"; exit 1; }
     printf '%s\n' "$result"
 )
-usage() { printf '%s\n' 'nas-usb start|stop|controllers|list|status|rescan' 'nas-usb enable|disable|standby|wake|power DISK' 'nas-usb mount|unmount PARTITION' 'nas-usb remount TARGET ro|rw'; }
+usage() { printf '%s\n' 'nas-usb start|stop|controllers|list|status|rescan' 'nas-usb enable|wake|power TARGET' 'nas-usb disable DISK [--hard]' 'nas-usb standby DISK' 'nas-usb mount|unmount PARTITION' 'nas-usb remount TARGET ro|rw'; }
 main() {
     action=${1:-}; [ "$#" -eq 0 ] || shift
     case $action in --version) echo "$VERSION"; return;; -h|--help) usage; return;; esac
     case $action in start|stop|controllers|list|status|rescan|_start|_stop) [ "$#" = 0 ] || return 2;;
-        enable|disable|standby|wake|power|mount|unmount) [ "$#" = 1 ] && [ -n "$1" ] || return 2;;
+        disable) [ "$#" = 1 ] || { [ "$#" = 2 ] && [ "$2" = --hard ]; } || return 2; [ -n "$1" ] || return 2;;
+        enable|standby|wake|power|mount|unmount) [ "$#" = 1 ] && [ -n "$1" ] || return 2;;
         remount) [ "$#" = 2 ] && [ -n "$1" ] || return 2; case $2 in ro|rw) :;; *) return 2;; esac;;
         *) usage >&2; return 2;; esac
     [ "$(id -u)" = 0 ] || { fail 'Run with sudo'; return 1; }
     case $action in start|stop) systemctl "$action" nas-usb.service; return;; controllers) disks ''; return;; esac
     config || return 1
     [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ "$(stat -c '%u:%a' "$ROOT")" = 0:755 ] || { fail 'Expected root-owned mode 0755 /srv/nas'; return 1; }
-    mkdir -p "$RUN/mounts" "$RUN/disabled" || return 1
+    mkdir -p "$RUN/mounts" "$RUN/disabled" "$RUN/hard" || return 1
     exec 9>"$RUN/lock" || return 1
     if [ "$action" = _stop ]; then flock -w 60 9; else flock -n 9; fi || { fail 'Another operation in progress'; return 1; }
     case $action in
-        list|status) report "$action"; return;;
+        list|status) if [ "$action" = status ]; then printf 'Service: %s\n' "$(systemctl show -p ActiveState --value nas-usb.service)"; fi; report "$action"; return;;
         _start) rm -f "$RUN/disabled/"*; sleep "$startup_wait"; scan || log 'Startup completed with errors'; return 0;;
         _stop) stop_all; return;;
     esac
-    systemctl is-active --quiet nas-usb.service || { fail 'Start nas-usb.service first'; return 1; }
+    [ "$action" = power ] || systemctl is-active --quiet nas-usb.service || { fail 'Start nas-usb.service first'; return 1; }
     [ "$action" != rescan ] || { scan; return; }
     target=$1; requested_mode=${2:-}; kind=volume
     case $action in enable|disable|standby|wake|power) kind=disk;; esac
-    selected=$(resolve "$target" "$kind") || return 1
+    case $target in
+        usb:*)
+            r=$(hard_lookup "$target") || { fail "Unknown hard-sleep target: $target"; return 1; }
+            case $action in
+                power) printf '%s: %s; ATA state unknown\n' "$target" "$(hard_state "$r")"; return;;
+                enable|wake) selected=$(hard_reconnect "$r") || return 1;;
+                *) fail 'Use enable or wake for reserved USB ports'; return 1;;
+            esac;;
+        *) selected=$(resolve "$target" "$kind") || return 1;;
+    esac
     set -- $selected; d=$1; seq=$2; n=$3
     verify "$d" "$seq" "$n" || return 1
     flag=$RUN/disabled/$d.$seq
+    if r=$(hard_record_for_disk "$d"); then fail "Reserved USB port: use usb:${r##*/} to recover"; return 1; fi
     case $action in
         enable) rm -f "$flag" && activate_disk "$d" "$seq";;
-        disable) deactivate_disk "$d" "$seq" && : > "$flag";;
+        disable) if [ "$requested_mode" = --hard ]; then hard_disable "$d" "$seq"; else deactivate_disk "$d" "$seq" && : > "$flag"; fi;;
         mount) [ ! -f "$flag" ] || { fail 'Disk disabled; enable it first'; return 1; }; mount_volume "$d" "$seq" "$n" ro;;
         unmount) unmount_volume "$d" "$seq" "$n";;
         remount) if [ "$n" = "$d" ]; then vs=$(volumes "$d" "$seq") || return 1; else vs=$n; fi

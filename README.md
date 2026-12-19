@@ -1,4 +1,4 @@
-# NAS-USB 0.2.1 — implementazione POSIX shell
+# NAS-USB 0.3.0 — implementazione POSIX shell
 
 Sostituisce integralmente la versione Python 0.1.0. Il programma, l'installer e i test sono script `#!/bin/sh` con sintassi POSIX; nessuna dipendenza da Python, Bash, jq, librerie aggiuntive o interpreti applicativi. Gli strumenti Linux usati (systemd, udev, sysfs, util-linux, GNU coreutils, hdparm) sono volutamente specifici della piattaforma. Non è un software portabile su altri kernel.
 
@@ -24,34 +24,36 @@ controller=0000:00:05.0
 startup_wait=15
 standby_minutes=30
 gid=0
+wake_timeout=30
 ```
 
-Indirizzo PCI esemplificativo: usare quello visto **nel guest**. `controllers` mostra nome kernel, diskseq e controller dei dischi dietro hub; collegare un disco di prova prima di eseguirlo. `startup_wait` è una grazia iniziale 0–60 secondi, seguita da udev settle; in assenza di inventario atteso non si può garantire che tutti i dischi siano già stati rilevati. `standby_minutes`: 0, 1–20, 30, 60, 90, 120. `gid`: gruppo numerico per NTFS, FAT ed exFAT, inizialmente root; ext e XFS mantengono i permessi nativi. La configurazione è letta come dati, mai eseguita.
+Indirizzo PCI esemplificativo: usare quello visto **nel guest**. `controllers` mostra nome kernel, diskseq e controller dei dischi dietro hub; collegare un disco di prova prima di eseguirlo. `startup_wait` è una grazia iniziale 0–60 secondi, seguita da udev settle; in assenza di inventario atteso non si può garantire che tutti i dischi siano già stati rilevati. `standby_minutes`: 0, 1–20, 30, 60, 90, 120. `gid`: gruppo numerico per NTFS, FAT ed exFAT, inizialmente root; ext e XFS mantengono i permessi nativi. `wake_timeout`: 1–300 secondi di polling per riconoscimento del disco o disconnessione (oltre al tempo delle operazioni di sistema). Default 30, anche con una configurazione precedente. La configurazione è letta come dati, mai eseguita.
 
 ## CLI
 
 | Comando | Comportamento |
 |---|---|
 | `controllers` | Scoperta dei controller con dischi dietro hub |
-| `list` | Dischi, partizioni, mount, proprietà filesystem in cache udev |
-| `status` | Stato dei mount e disattivazione logica |
+| `list` | Dischi, partizioni, mount, proprietà filesystem in cache udev e inventario hard sleep |
+| `status` | Stato del servizio, mount, disattivazione logica e hard sleep |
 | `start`, `stop` | Wrapper systemctl |
 | `rescan` | Rilevamento e mount RO dei nuovi filesystem, esclusi i dischi disabilitati |
-| `enable DISK` | Montaggio dei filesystem supportati e timer |
+| `enable TARGET` | Eventuale riconnessione USB verificata, mount RO e timer |
 | `disable DISK` | Unmount e standby, esclusione dal rescan fino a enable o riavvio del servizio |
+| `disable DISK --hard` | Unmount, standby, disconnessione della porta e del peer tramite sysfs |
 | `mount PARTITION`, `unmount PARTITION` | Mount RO o unmount di un singolo filesystem |
 | `remount TARGET ro`, `remount TARGET rw` | Unmount e nuovo mount con tentativo di ripristino in caso di errore |
 | `standby DISK` | hdparm -y solo dopo verifica che nessun filesystem del disco sia montato o in uso come swap/holder |
-| `wake DISK` | Lettura diretta di un blocco, senza mount |
-| `power DISK` | hdparm -C |
+| `wake TARGET` | Eventuale riconnessione USB verificata, lettura diretta di un blocco, senza mount; conserva disabled |
+| `power TARGET` | hdparm -C anche a servizio fermo; per hard sleep mostra lo stato USB e ATA sconosciuto |
 
-Target: nome kernel, `/dev/sdX`, `/dev/sdX1` oppure UUID/label univoca (nomi che sembrano nomi kernel sono riservati a questi ultimi). Per UUID/label vengono interrogati i filesystem, il che può risvegliare dischi. Le modalità RW e lo stato disabled non persistono oltre il riavvio del servizio. Rescan può rimontare una partizione smontata manualmente. Remount di un disco opera su tutte le partizioni supportate già montate, non è atomico. Non è previsto hotplug automatico; `rescan` è esplicito.
+Target: nome kernel, `/dev/sdX`, `/dev/sdX1` oppure UUID/label univoca (nomi che sembrano nomi kernel sono riservati a questi ultimi). Per UUID/label si leggono le proprietà in cache udev; se non disponibili usare il nome kernel. Per un disco in hard sleep usare il target `usb:9-1.3` (esempio), stampato da `disable --hard` e `list`. Non utilizzare un vecchio nome `/dev/sdX` dopo la disconnessione. Le modalità RW e lo stato soft-disabled non persistono oltre il riavvio del servizio. Le prenotazioni delle porte hard sleep persistono nello stesso boot anche dopo stop/start del servizio; non sono persistenti tra riavvii di Ubuntu. Rescan può rimontare una partizione smontata manualmente. Remount di un disco opera su tutte le partizioni supportate già montate, non è atomico. Non è previsto hotplug automatico; `rescan` è esplicito.
 
 ## Mount e arresto
 
 Mount root `/srv/nas`, root:root, 0755. Nome sanificato da label, altrimenti UUID o nome kernel; collisioni risolte con suffisso UUID/nome kernel, nell'ordine di rilevamento. Non rinomina mount esistenti: se due label sono uguali il nome assegnato può dipendere dall'ordine di scoperta. Directory non montate mode 000. Non usare file manager o client Samba con privilegi root. Supporto iniziale ext2/3/4, XFS, NTFS (ntfs3), exFAT, FAT. Nessuna formattazione, riparazione automatica, LVM, RAID, LUKS, Btrfs, APFS o HFS+. Anche eventuali partizioni tecniche FAT sono candidate: controllare l'inventario. RO predefinito; ext3/4 noload e XFS norecovery. RO non equivale a protezione hardware dalle scritture; un filesystem non pulito potrebbe non montarsi o risultare incoerente. Driver e bridge da verificare. Non forzare mount di volumi non puliti.
 
-Lo stato sotto `/run/nas-usb/` registra proprietà dei mount (sysfs, major/minor, diskseq) e disattivazioni, non un inventario persistente. `flock` serializza i comandi. Per ogni mount viene installato un drop-in temporaneo systemd `Before=nas-usb.service`, affinché il servizio possa eseguire unmount e standby prima dell'arresto della relativa unità mount. **La correttezza dell'ordinamento effettivo va verificata in Ubuntu**, prima di abilitare l'avvio automatico. `ExecStopPost` esegue il cleanup anche dopo un avvio fallito. Samba è ordinato prima del cleanup nello shutdown normale, quando partecipa alla stessa transazione; l'arresto manuale e le dipendenze di Samba dovranno essere integrati separatamente. Il servizio non esegue umount lazy o forzati, né sync globale; umount effettua il flush del filesystem. Gli errori di un disco non impediscono di tentare gli altri, ma impediscono lo standby del disco con unmount fallito. Systemd continua lo shutdown anche quando ExecStopPost fallisce. Timeout per singolo comando 45s (+3s per terminazione), timeout unità 900s. I timeout non risolvono necessariamente I/O bloccato nel kernel. Lo stato stopped della VM non certifica l'integrità dei dischi.
+Lo stato sotto `/run/nas-usb/` registra proprietà dei mount (sysfs, major/minor, diskseq) e disattivazioni, oltre a un inventario temporaneo dei dischi in hard sleep, non un inventario persistente. `flock` serializza i comandi. Per ogni mount viene installato un drop-in temporaneo systemd `Before=nas-usb.service`, affinché il servizio possa eseguire unmount e standby prima dell'arresto della relativa unità mount. **La correttezza dell'ordinamento effettivo va verificata in Ubuntu**, prima di abilitare l'avvio automatico. `ExecStopPost` esegue il cleanup anche dopo un avvio fallito. Samba è ordinato prima del cleanup nello shutdown normale, quando partecipa alla stessa transazione; l'arresto manuale e le dipendenze di Samba dovranno essere integrati separatamente. Il servizio non esegue umount lazy o forzati, né sync globale; umount effettua il flush del filesystem. Gli errori di un disco non impediscono di tentare gli altri, ma impediscono lo standby del disco con unmount fallito. Systemd continua lo shutdown anche quando ExecStopPost fallisce. Timeout per singolo comando 45s (+3s per terminazione), timeout unità 900s. I timeout non risolvono necessariamente I/O bloccato nel kernel. Lo stato stopped della VM non certifica l'integrità dei dischi.
 
 ## Primo collaudo (un disco con dati salvati altrove)
 
@@ -91,8 +93,53 @@ Eseguire uno shutdown ordinato da Proxmox, verificare VM stopped e poi spegnere 
 
 ## Verifiche di sviluppo
 
-`sh -n` sugli script, test con dash e BusyBox ash (25 casi ciascuno) con sysfs simulato e mock delle operazioni di I/O; `systemd-analyze verify` con percorso eseguibile locale. Non sono stati eseguiti mount o hdparm reali, avvio/arresto della VM, né test di integrazione hardware. Questa è una versione di collaudo, non una release stabile. I test possono essere ripetuti senza root con `sh test-nas-usb.sh`.
+`sh -n` sugli script, test con dash e BusyBox ash (50 casi ciascuno) con sysfs simulato e mock delle operazioni di I/O. La unità systemd è invariata rispetto alla 0.2.1. Non sono stati eseguiti mount o hdparm reali, avvio/arresto della VM, né test di integrazione hardware. Questa è una versione di collaudo, non una release stabile. I test possono essere ripetuti senza root con `sh test-nas-usb.sh`.
 
 ## Correzione 0.2.1
 
 `volumes()` conserva il nome del disco padre e il suo `diskseq` prima di sostituire i parametri posizionali con l'elenco delle partizioni. La versione 0.2.0 passava invece i nomi delle partizioni al controllo di identità, impedendo il mount. Aggiunti tre test di regressione: una partizione, due partizioni, filesystem direttamente sul disco. Nessun cambiamento alle politiche di mount, ai flag delle partizioni o alla configurazione.
+
+
+## Novità 0.3.0: hard sleep
+
+Le modalità sono indipendenti dall'effettiva rotazione dei piatti:
+
+| Modalità | Mount | Connessione USB | Risveglio ordinario |
+|---|---|---|---|
+| Enabled | RO/RW | Attiva | Sì, se in standby ATA |
+| Disabled | No | Attiva | Possibile tramite block device |
+| Hard sleep | No | Disattivata | Non tramite I/O ordinario |
+| Recovery required | No (non rimontare automaticamente) | Parziale o riattivata | Stato incerto |
+
+Il timer hdparm rimane invariato. Hard sleep usa gli attributi sysfs `disable` della porta foglia e dell'eventuale `peer` reciproco, senza uhubctl. Il programma valida il controller, l'hub padre e la porta, rifiuta bridge con più dischi, dispositivi compositi, peer occupati o non coerenti, e registra la prenotazione prima di disattivare la porta. Non opera sulle porte di cascata degli hub. Disabilita prima il peer vuoto, poi la porta del disco per ridurre il rischio di fallback USB. Per la riattivazione tenta prima il lato SuperSpeed. Se il kernel non espone un peer viene gestita soltanto la porta rilevata: su hardware con topologia incompleta non si garantisce l'isolamento dell'altra connessione. La disconnessione logica non garantisce il distacco VBUS né l'effettivo stato dei piatti; una volta disconnesso il disco lo stato ATA è sconosciuto. Il firmware del bridge può reagire diversamente da quello del disco WD provato.
+
+La prenotazione in `/run/nas-usb/hard/` contiene i percorsi delle porte, il precedente nome kernel e un fingerprint (VID/PID, seriale USB, geometria, modello e UUID disponibili in cache udev). Dopo la riattivazione si attende il riconoscimento del disco sulla porta o sul suo peer, si verifica il fingerprint e si usa il nuovo diskseq. Il confronto non costituisce una prova crittografica di identità; identificatori clonati possono essere indistinguibili. Non scollegare o sostituire fisicamente dischi o hub con prenotazioni aperte. Non sono previste mappature statiche o configurazioni per disco.
+
+Se una porta non risponde, il dispositivo non ricompare entro `wake_timeout`, o l'identità non coincide, la prenotazione viene conservata (`recovery-required` o `unavailable`). Rescan non monta dischi su porte riservate. Riprovare esplicitamente `wake`/`enable` dopo aver risolto il problema, non forzare il mount. Se un disco diverso è stato collegato al posto di quello atteso, non viene autorizzato: ripristinare il disco originale oppure arrestare ordinatamente la VM e fare un ciclo di alimentazione dell'hub. Non cancellare i record a servizio attivo. I dischi in hard sleep non sono interrogati durante shutdown; eventuali dischi ancora connessi su una porta riservata vengono lasciati intatti e il servizio segnala l'errore. Gli errori non impediscono a systemd di proseguire lo shutdown. Il ciclo di alimentazione dell'hub è anche la procedura di ripristino se un reset lascia porte disabilitate senza inventario runtime. Nessuna garanzia di persistenza dello stato delle porte dopo reset del controller.
+
+### Collaudo incrementale 0.3.0
+
+Usare lo stesso disco di prova (esempio `/dev/sdb`, verificare prima l'inventario), senza Samba o altri servizi concorrenti. Installare con servizio arrestato; l'installer preserva la configurazione precedente.
+
+```sh
+sudo systemctl start nas-usb
+sudo nas-usb list
+sudo nas-usb disable /dev/sdb --hard
+sudo nas-usb status
+sudo nas-usb list
+lsusb -t
+lsblk
+```
+
+Verificare fisicamente che i piatti restino fermi e che le altre porte siano funzionanti. Usare il target USB restituito dal comando, ad esempio:
+
+```sh
+sudo nas-usb power usb:9-1.3
+sudo nas-usb rescan
+sudo nas-usb wake usb:9-1.3
+sudo nas-usb list
+```
+
+Dopo `wake` il disco è connesso e risvegliato, ma smontato e disabled. Annotare il nuovo nome kernel prima di `enable` o `disable`. Provare poi un secondo ciclo hard sleep con `enable usb:9-1.3` al posto di `wake`: deve montare nuovamente in RO. Testare anche la porta USB3, un hub in cascata, due dischi contemporaneamente, un filesystem occupato, e lo shutdown ordinato da Proxmox con un disco in hard sleep. Non abilitare lo startup automatico fino al collaudo di systemd e dell'intero ciclo di alimentazione. Non integrare Samba e Jellyfin prima di aver completato queste verifiche.
+
+La 0.3.0 non aggiunge dipendenze runtime né modifica il file di unità systemd. Il codice applicativo, l'installer e i test rimangono in POSIX shell. Le prove hardware del meccanismo sysfs sono state effettuate manualmente con il WD USB2 sulla VM; i nuovi comandi integrati non sono ancora collaudati su hardware reale.
