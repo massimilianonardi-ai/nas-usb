@@ -1,0 +1,21 @@
+name: NAS-USB validation
+on:
+  push:
+    branches:
+      - validation/v0.4.0
+permissions:
+  contents: read
+jobs:
+  dash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate exact product and tests
+        shell: bash
+        run: |
+          set -e
+          git hash-object nas-usb test-nas-usb.sh
+          dash -n nas-usb
+          dash -n test-nas-usb.sh
+          dash test-nas-usb.sh
