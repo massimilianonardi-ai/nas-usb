@@ -445,5 +445,183 @@ stale_reused_name() {
     [ "$(choose_path sda 41 sda1)" = "$ROOT/film--uuid-1" ] && main release --stale && [ "$(choose_path sda 41 sda1)" = "$ROOT/film" ]
 }
 check 'stale mount ownership cleanup restores original label path' stale_reused_name
+# 0.4.0: lifecycle policy is opt-in. The original cases above are unchanged.
+policy_config() {
+    hard_fixture
+    CONF=$T/hcase/config
+    printf 'controller=%s\n' "$controller" > "$CONF"
+    config && [ "$on_start" = none ] && [ "$on_stop" = standby-all ] || return 1
+    printf 'on_start= pci-bind   wake-all\non_stop=standby-all usb-root-disable\n' >> "$CONF"
+    config && [ "$on_start" = 'pci-bind wake-all' ] && [ "$on_stop" = 'standby-all usb-root-disable' ]
+}
+check 'policy defaults and ordered sequence configuration' policy_config
+policy_bad() {
+    hard_fixture; CONF=$T/hcase/config
+    printf 'controller=%s\non_start=none\non_stop=standby-all $(touch %s)\n' "$controller" "$T/executed-policy" > "$CONF"
+    ! config && [ ! -e "$T/executed-policy" ] &&
+    ! procedure_sequence '*' && ! procedure_sequence '' && ! procedure_sequence 'none invalid'
+}
+check 'invalid procedure tokens and shell expressions rejected' policy_bad
+policy_fixture() {
+    hard_fixture; cli_fixture
+    on_start=none on_stop=standby-all startup_wait=0
+}
+policy_start_order() {
+    policy_fixture
+    on_start='pci-bind wake-all'
+    pci_transition() { printf 'pci-%s\n' "$1" >> "$T/hcase/commands"; }
+    procedure_wake_all() { echo wake-all >> "$T/hcase/commands"; }
+    sleep() { echo startup-wait >> "$T/hcase/commands"; }
+    scan() { echo scan >> "$T/hcase/commands"; }
+    main _start && [ "$(cat "$T/hcase/commands")" = "$(printf 'pci-bind\nwake-all\nstartup-wait\nscan')" ]
+}
+check 'start procedures precede existing discovery and startup wait' policy_start_order
+policy_start_fail() {
+    policy_fixture; on_start='pci-bind wake-all'
+    pci_transition() { return 1; }
+    procedure_wake_all() { echo wake >> "$T/hcase/commands"; }
+    scan() { echo scan >> "$T/hcase/commands"; }
+    ! main _start && [ ! -s "$T/hcase/commands" ]
+}
+check 'failed start procedure prevents later procedures and mounts' policy_start_fail
+policy_default_stop() {
+    policy_fixture
+    main _stop &&
+    [ "$(cat "$T/hcase/commands")" = "$(printf 'umount -- %s/film\nhdparm -y /dev/sda' "$ROOT")" ]
+}
+check 'default stop retains original unmount and standby' policy_default_stop
+policy_none_stop() {
+    policy_fixture; on_stop=none
+    main _stop && [ "$(cat "$T/hcase/commands")" = "umount -- $ROOT/film" ]
+}
+check 'none stop unmounts without ATA or controller operations' policy_none_stop
+policy_stop_order() {
+    policy_fixture; on_stop='standby-all usb-root-disable'
+    root_transition() { printf 'root-%s\n' "$1" >> "$T/hcase/commands"; }
+    main _stop &&
+    [ "$(cat "$T/hcase/commands")" = "$(printf 'umount -- %s/film\nhdparm -y /dev/sda\nroot-1' "$ROOT")" ]
+}
+check 'custom stop cleanup precedes standby and root isolation' policy_stop_order
+policy_stop_busy() {
+    policy_fixture; on_stop='standby-all pci-unbind'; FAIL_UNMOUNT=yes
+    pci_transition() { echo pci >> "$T/hcase/commands"; }
+    ! main _stop && ! grep -Eq '^hdparm|^pci' "$T/hcase/commands"
+}
+check 'failed cleanup prevents configured stop procedures' policy_stop_busy
+policy_standby_failure() {
+    policy_fixture; on_stop='standby-all pci-unbind'
+    standby_disk() { return 1; }
+    pci_transition() { echo pci >> "$T/hcase/commands"; }
+    ! main _stop && ! grep -q '^pci' "$T/hcase/commands"
+}
+check 'sequence stops after a failed procedure' policy_standby_failure
+policy_disk_cycle() {
+    policy_fixture
+    main procedure hard-sleep-all && [ "$(hard_state "$old_record")" = hard-sleep ] || return 1
+    RECONNECT=yes
+    main procedure wake-all && [ ! -e "$old_record" ] && [ -f "$RUN/disabled/sdz.42" ] &&
+    grep -q '^hdparm --read-sector 0 /dev/sdz$' "$T/hcase/commands" && [ ! -e "$T/hcase/activated" ]
+}
+check 'bulk hard sleep and wake use identity-checked per-disk routines' policy_disk_cycle
+policy_direct_standby_busy() {
+    policy_fixture
+    ! main procedure standby-all && [ ! -s "$T/hcase/commands" ]
+}
+check 'direct standby-all refuses mounted disk' policy_direct_standby_busy
+policy_root_fixture() {
+    policy_fixture
+    rm -f "$RUN/mounts/film"
+    printf '1 0 0:1 / / rw - rootfs rootfs rw\n' > "$MI"
+    r2=$pci/usb1/1-0:1.0/usb1-port1; r3=$pci/usb2/2-0:1.0/usb2-port1
+    drv=$SYS/bus/pci/drivers/xhci_hcd
+    mkdir -p "$r2" "$r3" "$drv" "$SYS/bus/usb/devices"
+    ln -s "$r3" "$r2/peer"; ln -s "$r2" "$r3/peer"
+    printf '480\n' > "$pci/usb1/speed"; printf '10000\n' > "$pci/usb2/speed"
+    printf '0\n' > "$r2/disable"; printf '0\n' > "$r3/disable"
+    ln -s "$drv" "$pci/driver"
+    # Simulate sysfs write effects only; do not mock root discovery or guards.
+    run() {
+        [ "$1" = sh ] && [ "$#" = 6 ] || return 1
+        case $5 in
+            "$r2"|"$r3")
+                printf 'root %s %s\n' "$5" "$6" >> "$T/hcase/commands"
+                [ "${FAIL_ROOT:-}" != "$5:$6" ] || return 1
+                printf '%s\n' "$6" > "$5/disable";;
+            "$drv/unbind")
+                [ "$6" = "$controller" ] || return 1
+                echo unbind >> "$T/hcase/commands"; rm "$pci/driver";;
+            "$drv/bind")
+                [ "$6" = "$controller" ] || return 1
+                echo bind >> "$T/hcase/commands"; ln -s "$drv" "$pci/driver";;
+            *) return 1;;
+        esac
+    }
+}
+policy_root_cycle() {
+    policy_root_fixture
+    other=$SYS/devices/pci0000:00/0000:00:06.0/usb8/8-0:1.0/usb8-port1
+    mkdir -p "$other"; printf '0\n' > "$other/disable"
+    main procedure usb-root-disable && [ "$(cat "$r2/disable" "$r3/disable" | tr -d '\n')" = 11 ] &&
+    main procedure usb-root-disable && main procedure usb-root-enable &&
+    [ "$(cat "$r2/disable" "$r3/disable" | tr -d '\n')" = 00 ] && [ "$(cat "$other/disable")" = 0 ] &&
+    [ "$(cat "$T/hcase/commands")" = "$(printf 'root %s 1\nroot %s 1\nroot %s 0\nroot %s 0' "$r3" "$r2" "$r3" "$r2")" ]
+}
+check 'root pair isolated and restored SuperSpeed first, other PCI untouched, no-op repeat' policy_root_cycle
+policy_root_busy() {
+    policy_root_fixture
+    printf '10 1 8:1 / %s/film ro - ext4 /dev/sda1 ro\n' "$ROOT" >> "$MI"
+    ! main procedure usb-root-disable && ! main procedure pci-unbind && [ ! -s "$T/hcase/commands" ]
+}
+check 'mounted volume prevents both root and PCI disconnect' policy_root_busy
+policy_root_bad_peer() {
+    policy_root_fixture; rm "$r2/peer"
+    ! main procedure usb-root-disable && [ ! -s "$T/hcase/commands" ]
+}
+check 'root peer mismatch refused before any write' policy_root_bad_peer
+policy_root_partial() {
+    policy_root_fixture; FAIL_ROOT=$r2:1
+    ! main procedure usb-root-disable && [ "$(cat "$r3/disable")" = 1 ] && [ "$(cat "$r2/disable")" = 0 ] &&
+    FAIL_ROOT= && main procedure usb-root-disable && [ "$(cat "$r2/disable")" = 1 ]
+}
+check 'partial root transition remains visible and can be retried' policy_root_partial
+policy_foreign_storage() {
+    policy_root_fixture
+    direct=$pci/usb1/1-3/block/sdc; mkdir -p "$direct"
+    ln -s "$direct" "$SYS/class/block/sdc"
+    ! main procedure usb-root-disable && ! main procedure pci-unbind && [ ! -s "$T/hcase/commands" ]
+}
+check 'controller-wide operation refuses directly attached unmanaged storage' policy_foreign_storage
+policy_foreign_interface() {
+    policy_root_fixture
+    foreign=$pci/usb1/1-3/1-3:1.0; mkdir -p "$foreign"
+    echo 03 > "$foreign/bInterfaceClass"
+    ln -s "$foreign" "$SYS/bus/usb/devices/1-3:1.0"
+    ! main procedure pci-unbind && [ ! -s "$T/hcase/commands" ]
+}
+check 'controller-wide disconnect refuses non-storage USB interface' policy_foreign_interface
+policy_reserved_controller() {
+    policy_root_fixture; mkdir -p "$old_record"
+    ! main procedure usb-root-disable && ! main procedure pci-unbind && [ ! -s "$T/hcase/commands" ]
+}
+check 'controller-wide transition retains hard-sleep reservations' policy_reserved_controller
+policy_pci_cycle() {
+    policy_root_fixture
+    main procedure pci-bind && [ ! -s "$T/hcase/commands" ] &&
+    main procedure pci-unbind && [ ! -L "$pci/driver" ] &&
+    main procedure pci-unbind && main procedure pci-bind && [ -L "$pci/driver" ] &&
+    [ "$(cat "$T/hcase/commands")" = "$(printf 'unbind\nbind')" ]
+}
+check 'PCI bind/unbind uses configured xHCI and is idempotent' policy_pci_cycle
+policy_foreign_driver() {
+    policy_root_fixture; rm "$pci/driver"
+    mkdir "$SYS/bus/pci/drivers/other"; ln -s "$SYS/bus/pci/drivers/other" "$pci/driver"
+    ! main procedure pci-unbind && [ ! -s "$T/hcase/commands" ]
+}
+check 'unexpected PCI driver rejected' policy_foreign_driver
+policy_cli_invalid() {
+    policy_fixture
+    ! main procedure 'none pci-unbind' && ! main procedure unknown && ! main procedure none extra && [ ! -s "$T/hcase/commands" ]
+}
+check 'manual procedure takes exactly one known parameter-free name' policy_cli_invalid
 printf '%s passed, %s failed\n' "$pass" "$fail_count"
 [ "$fail_count" = 0 ]

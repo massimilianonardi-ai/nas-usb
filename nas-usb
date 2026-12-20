@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.3.2
+VERSION=0.4.0
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -20,6 +20,7 @@ pci_name() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}
 timer() { case $1 in 30|60|90|120) echo "$((240+$1/30))";; *) number "$1" && [ "$1" -le 20 ] && echo "$(($1*12))";; esac; }
 config() {
     controller= startup_wait=15 standby_minutes=30 gid=0 wake_timeout=30
+    on_start=none on_stop=standby-all
     [ -f "$CONF" ] || { fail "Missing $CONF"; return 1; }
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in ''|'#'*) continue;; esac
@@ -29,9 +30,13 @@ config() {
             standby_minutes=*) standby_minutes=${line#*=};;
             gid=*) gid=${line#*=};;
             wake_timeout=*) wake_timeout=${line#*=};;
+            on_start=*) on_start=${line#*=};;
+            on_stop=*) on_stop=${line#*=};;
             *) fail "Unknown configuration entry: $line"; return 1;;
         esac
     done < "$CONF"
+    on_start=$(procedure_sequence "$on_start") || { fail 'Invalid on_start procedure sequence'; return 1; }
+    on_stop=$(procedure_sequence "$on_stop") || { fail 'Invalid on_stop procedure sequence'; return 1; }
     pci_name "$controller" && [ -r "$SYS/bus/pci/devices/$controller/class" ] &&
         case $(cat "$SYS/bus/pci/devices/$controller/class") in 0x0c03*) true;; *) false;; esac || { fail 'Configure a valid USB PCI controller in the guest'; return 1; }
     number "$wake_timeout" && [ "$wake_timeout" -ge 1 ] && [ "$wake_timeout" -le 300 ] && number "$startup_wait" && [ "$startup_wait" -le 60 ] && number "$gid" && [ "$gid" -le 2147483647 ] && timer "$standby_minutes" >/dev/null || { fail 'Invalid configuration values'; return 1; }
@@ -221,6 +226,7 @@ deactivate_disk() (
     ns=$(nodes "$1") || exit 1
     rc=0
     for n in $ns; do unmount_volume "$1" "$2" "$n" || rc=1; done
+    [ "${3:-standby}" != unmount-only ] || exit "$rc"
     [ "$rc" = 0 ] && standby_disk "$1" "$2"
 )
 change_volume() (
@@ -537,7 +543,7 @@ stop_all() (
         if hard_record_for_disk "$d" >/dev/null; then
             log "Reserved USB port still connected: $d; leaving it untouched"; rc=1; continue
         fi
-        deactivate_disk "$d" "$seq" || { log "Cleanup failed: $d"; rc=1; }
+        deactivate_disk "$d" "$seq" "${1:-standby}" || { log "Cleanup failed: $d"; rc=1; }
     done <<END
 $snapshot
 END
@@ -547,6 +553,157 @@ END
     done
     exit "$rc"
 )
+# Lifecycle procedure names are data, not shell expressions.
+procedure_known() {
+    case $1 in none|standby-all|hard-sleep-all|wake-all|usb-root-disable|usb-root-enable|pci-unbind|pci-bind) return 0;; *) return 1;; esac
+}
+procedure_sequence() (
+    set -f
+    set -- $1
+    [ "$#" -gt 0 ] || exit 1
+    for name do procedure_known "$name" || exit 1; done
+    printf '%s\n' "$*"
+)
+# Individual disk procedures reuse the existing identity and I/O checks.
+procedure_disks() (
+    snapshot=$(disks "$controller") || exit 1
+    rc=0
+    while read -r d seq pci; do
+        [ -n "$d" ] || continue
+        if hard_record_for_disk "$d" >/dev/null; then
+            log "Reserved USB port still connected: $d; leaving it untouched"
+            rc=1; continue
+        fi
+        case $1 in
+            standby-all) standby_disk "$d" "$seq" || rc=1;;
+            hard-sleep-all) hard_disable "$d" "$seq" || rc=1;;
+            wake-all) { verify "$d" "$seq" "$d" && run hdparm --read-sector 0 "/dev/$d" >/dev/null; } || rc=1;;
+        esac
+    done <<END
+$snapshot
+END
+    exit "$rc"
+)
+procedure_wake_all() (
+    rc=0
+    for r in "$RUN/hard/"*; do
+        [ -d "$r" ] || continue
+        hard_reconnect "$r" >/dev/null || rc=1
+    done
+    procedure_disks wake-all || rc=1
+    exit "$rc"
+)
+# Controller-wide disconnect requires a dedicated, quiescent controller.
+# Directly attached storage and non-storage interfaces are not NAS-managed.
+controller_quiescent() (
+    pci=$(readlink -e "$SYS/bus/pci/devices/$controller") || exit 1
+    [ -r "$MI" ] && [ -r "$SWAPS" ] && awk 'END{if(NR==0) exit 1}' "$MI" && awk 'END{if(NR==0) exit 1}' "$SWAPS" || { fail 'Cannot inspect mounts or swap'; exit 2; }
+    for r in "$RUN/hard/"*; do
+        [ ! -d "$r" ] || { fail 'Controller transition refused with hard-sleep reservations; use wake or release first'; exit 3; }
+    done
+    for r in "$RUN/mounts/"*; do
+        [ -f "$r" ] || continue
+        if occupied "$ROOT/${r##*/}"; then fail "Residual mount: $ROOT/${r##*/}"; exit 4; fi
+    done
+    for b in "$SYS/class/block/"*; do
+        [ -e "$b" ] || continue
+        p=$(readlink -e "$b") || exit 5
+        case $p in "$pci"/*) :;; *) continue;; esac
+        n=${b##*/}
+        [ "$(scope "$n")" = "$controller" ] || { fail "Non-managed block device on controller: $n"; exit 6; }
+        if [ -f "$b/partition" ]; then d=${p%/*}; d=${d##*/}; else d=$n; fi
+        printf '%s\n' "$d" | grep -Eq '^sd[a-z]+$' && [ "$(cat "$SYS/class/block/$d/device/type")" = 0 ] || { fail "Non-managed disk type: $d"; exit 10; }
+        seq=$(cat "$SYS/class/block/$d/diskseq") && number "$seq" && verify "$d" "$seq" "$n" && unused_node "$n" || exit 7
+    done
+    for u in "$SYS/bus/usb/devices/"*; do
+        [ -e "$u" ] || continue
+        p=$(readlink -e "$u") || exit 8
+        case $p in "$pci"/*) :;; *) continue;; esac
+        if [ -r "$p/bInterfaceClass" ]; then
+            case $(cat "$p/bInterfaceClass") in 08|09) :;; *) fail "Non-storage USB interface on controller: ${u##*/}"; exit 9;; esac
+        fi
+    done
+)
+# Root ports are a separate scope: never broaden valid_port/peer_port, which
+# intentionally restrict the existing per-disk hard-sleep implementation.
+root_ports() (
+    pci=$(readlink -e "$SYS/bus/pci/devices/$controller") || exit 1
+    found=no
+    for h in "$pci"/usb*; do
+        [ -d "$h" ] || continue
+        name=${h##*/}; bus=${name#usb}
+        number "$bus" || exit 2
+        for p in "$h/$bus-0:1.0/$name"-port*; do
+            [ -d "$p" ] || continue
+            n=${p##*-port}; number "$n" || exit 3
+            [ "$(readlink -e "$p")" = "$p" ] && [ -r "$p/disable" ] && [ -w "$p/disable" ] || { fail "Unavailable root USB port: $p"; exit 4; }
+            case $(cat "$p/disable") in 0|1) :;; *) exit 5;; esac
+            found=yes
+            printf '%s\n' "$p"
+        done
+    done
+    [ "$found" = yes ] || { fail 'No controllable root USB ports'; exit 6; }
+)
+root_transition() (
+    ports=$(root_ports) || exit 1
+    # Verify all exposed companion links before the first write.
+    for p in $ports; do
+        [ -L "$p/peer" ] || continue
+        peer=$(readlink -e "$p/peer") || exit 2
+        [ "$peer" != "$p" ] && [ "$(readlink -e "$peer/peer")" = "$p" ] && printf '%s\n' "$ports" | grep -Fxq -- "$peer" || { fail "Invalid root USB peer: $p"; exit 3; }
+    done
+    changed=no
+    for p in $ports; do [ "$(cat "$p/disable")" = "$1" ] || changed=yes; done
+    [ "$changed" = yes ] || exit 0
+    controller_quiescent || exit 4
+    # SuperSpeed first, then the remaining root ports (both directions).
+    for speed in fast slow; do
+        for p in $ports; do
+            h=${p%/*}; h=${h%/*}
+            if awk '($1+0)>=5000 {ok=1} END{exit !ok}' "$h/speed"; then kind=fast; else kind=slow; fi
+            [ "$kind" = "$speed" ] || continue
+            [ "$(cat "$p/disable")" != "$1" ] || continue
+            run sh -c 'printf "%s\n" "$2" > "$1/disable"' sh "$p" "$1" && [ "$(cat "$p/disable")" = "$1" ] || { fail "Root USB port transition failed: $p"; exit 5; }
+        done
+    done
+)
+pci_transition() (
+    pci=$(readlink -e "$SYS/bus/pci/devices/$controller") || exit 1
+    driver=$SYS/bus/pci/drivers/xhci_hcd
+    expected=$(readlink -e "$driver") || { fail 'xHCI PCI driver unavailable'; exit 2; }
+    [ "$(cat "$pci/class")" = 0x0c0330 ] || { fail 'PCI bind/unbind requires xHCI'; exit 3; }
+    if [ -L "$pci/driver" ]; then
+        [ "$(readlink -e "$pci/driver")" = "$expected" ] || { fail 'Unexpected PCI driver'; exit 4; }
+        [ "$1" != bind ] || exit 0
+    else
+        [ "$1" != unbind ] || exit 0
+    fi
+    controller_quiescent || exit 5
+    run sh -c 'printf "%s\n" "$2" > "$1"' sh "$driver/$1" "$controller" || { fail "PCI $1 failed: $controller"; exit 6; }
+    case $1 in
+        bind) [ "$(readlink -e "$pci/driver")" = "$expected" ];;
+        unbind) [ ! -L "$pci/driver" ];;
+    esac || { fail "PCI $1 verification failed: $controller"; exit 7; }
+)
+procedures_run() (
+    sequence=$(procedure_sequence "$1") || { fail 'Invalid lifecycle procedure sequence'; exit 1; }
+    set -f
+    set -- $sequence
+    set +f
+    for name do
+        log "Procedure: $name"
+        case $name in
+            none) :;;
+            standby-all|hard-sleep-all) procedure_disks "$name";;
+            wake-all) procedure_wake_all;;
+            usb-root-disable) root_transition 1;;
+            usb-root-enable) root_transition 0;;
+            pci-unbind) pci_transition unbind;;
+            pci-bind) pci_transition bind;;
+        esac || { log "Procedure failed: $name; remaining sequence skipped"; exit 1; }
+    done
+)
+
 report() (
     snapshot=$(disks "$controller") || exit 1
     while read -r d seq pci; do
@@ -596,11 +753,12 @@ END
     [ "$count" = 1 ] || { fail "Unknown or ambiguous managed target: $1"; exit 1; }
     printf '%s\n' "$result"
 )
-usage() { printf '%s\n' 'nas-usb start|stop|controllers|list|status|rescan' 'nas-usb enable|wake|power TARGET' 'nas-usb disable DISK [--hard]' 'nas-usb standby DISK' 'nas-usb release usb:PORT|--stale' 'nas-usb mount|unmount PARTITION' 'nas-usb remount TARGET ro|rw'; }
+usage() { printf '%s\n' 'nas-usb start|stop|controllers|list|status|rescan' 'nas-usb enable|wake|power TARGET' 'nas-usb disable DISK [--hard]' 'nas-usb standby DISK' 'nas-usb release usb:PORT|--stale' 'nas-usb procedure NAME' 'nas-usb mount|unmount PARTITION' 'nas-usb remount TARGET ro|rw'; }
 main() {
     action=${1:-}; [ "$#" -eq 0 ] || shift
     case $action in --version) echo "$VERSION"; return;; -h|--help) usage; return;; esac
     case $action in start|stop|controllers|list|status|rescan|_start|_stop) [ "$#" = 0 ] || return 2;;
+        procedure) [ "$#" = 1 ] && procedure_known "$1" || return 2;;
         release) [ "$#" = 1 ] || return 2; case $1 in usb:*) :;; --stale) :;; *) return 2;; esac;;
         disable) [ "$#" = 1 ] || { [ "$#" = 2 ] && [ "$2" = --hard ]; } || return 2; [ -n "$1" ] || return 2;;
         enable|standby|wake|power|mount|unmount) [ "$#" = 1 ] && [ -n "$1" ] || return 2;;
@@ -615,8 +773,15 @@ main() {
     if [ "$action" = _stop ]; then flock -w 60 9; else flock -n 9; fi || { fail 'Another operation in progress'; return 1; }
     case $action in
         list|status) if [ "$action" = status ]; then printf 'Service: %s\n' "$(systemctl show -p ActiveState --value nas-usb.service)"; fi; report "$action"; return;;
-        _start) rm -f "$RUN/disabled/"*; sleep "$startup_wait"; scan || log 'Startup completed with errors'; return 0;;
-        _stop) stop_all; return;;
+        _start)
+            procedures_run "$on_start" || return 1
+            rm -f "$RUN/disabled/"*; sleep "$startup_wait"; scan || log 'Startup completed with errors'; return 0;;
+        _stop)
+            # Preserve the original per-disk best-effort shutdown by default.
+            if [ "$on_stop" = standby-all ]; then stop_all; return; fi
+            stop_all unmount-only || { log 'Cleanup incomplete; stop procedures skipped'; return 1; }
+            procedures_run "$on_stop"; return;;
+        procedure) procedures_run "$1"; return;;
         release) if [ "$1" = --stale ]; then release_stale; else release_port "$1"; fi; return;;
     esac
     [ "$action" = power ] || systemctl is-active --quiet nas-usb.service || { fail 'Start nas-usb.service first'; return 1; }
