@@ -92,3 +92,41 @@ Unbind removed the root hubs and downstream devices; controller reported D0, dis
 ## Validation provenance
 
 Original 19 December journal and 20 December individual-port terminal excerpts were available; subsequent root-port and PCI outcomes and full port mapping were recovered from prior conversation context/operator report, not a complete raw transcript. Do not represent reconstructed paths or observations as new physical tests. v0.3.2's 68 Dash simulated tests passed on Ubuntu; BusyBox is outside the product requirements. Subsequent hardware tests are evidence for the strategy, not proof of a later release's implementation.
+
+
+## v0.4.0 — reference-VM validation, 2026-12-20
+
+Exact tested revision: c0734202e3a150e557fac78877dc16a68d2465a7. Operator verified nas-usb blob fb3648e0c081d27637f7daf9f3465a27f0646b81 and test blob 17e289f6165a8cd2e3c27930194468cc5a9f1d5c. Ubuntu Server guest / Proxmox, dedicated xHCI BDF 0000:01:00.0, powered Amazon Basics hub and two ST9500325AS NTFS disks on physical ports 1 and 10. Tests executed by the operator; evidence from supplied terminal logs, not assistant-side hardware access.
+
+| Test scope | Observed result |
+|---|---|
+| 01–04: syntax, Dash suite, installation, empty hub | 89/89 simulated cases passed on reference VM, matching source hashes; 26/26 port attributes enabled. |
+| 05–08: manual root and PCI transitions, empty powered hub | All exit 0; root disable retained root hubs and driver, PCI unbind removed both root hubs and driver while BDF remained D0; both inverse operations restored topology. |
+| 09–12: default start/stop | Both disks discovered and mounted RO, duplicate labels disambiguated, ATA timer 30 min, unmount before standby, restart restored both mounts. |
+| 13–16: individual operations | Mount/unmount, RW/RO, soft disable/rescan/enable, hard disable/rescan/wake/enable succeeded; other disk unaffected; hdparm -C reported standby even after ordinary wake, so actual spindle wake not independently established. |
+| 17–19: recovery | Release succeeded, immediate rescan could precede reenumeration, both peer attributes returned 0, later rescan restored disk; stale disabled records removed, live mount records preserved. Physical unplug during empty-port test not explicitly recorded; identity mismatch and stale mount-record deletion covered by automated suite. |
+| 20–23: configured lifecycle | none, hard-sleep/wake, USB root isolation and PCI isolation all succeeded on same-boot stop/start with both disks; RO restored. Enumeration reversed after PCI bind, as expected under existing label-collision policy. |
+| 24–25: safeguards | Direct standby-all/root-disable/pci-unbind rejected mounted filesystems. Busy unmount failed, other volume unmounted, no stop procedure ran, both devices remained connected, subsequent start restored mounts. systemctl stop exit 0 despite ExecStopPost exit 1 and failed unit; inspect unit state/journal. |
+| 26–28: boot lifecycle with PCI policy | Service enabled; actual VM shutdown journal shows ordered cleanup, standby and unbind, successful unit stop. Next boot automatic service startup and both RO mounts succeeded. Operator reported “shutdown tutto spento e riavvio”; continued hub power and duration of spindle observation not explicitly stated. |
+
+Installed configuration (deployment-specific, not product defaults):
+
+```ini
+controller=0000:01:00.0
+startup_wait=15
+standby_minutes=30
+wake_timeout=30
+gid=0
+on_start=pci-bind
+on_stop=standby-all pci-unbind
+```
+
+Final journal (guest UTC, 20 December):
+- 16:38:14 — Stopping service; both mount paths unmounted; standby-all, standby commands for sdb and sdc, pci-unbind.
+- 16:38:15 — Deactivated successfully; stopped service.
+- 16:38:53 — next boot, starting service; pci-bind.
+- 16:39:11–13 — sdb1 and sdc1 mounted RO; both standby timers set to 241 (30 minutes).
+- 16:39:13 — Finished service. systemctl reports enabled and active; xHCI bound, USB2/USB3 topology restored.
+- Final inventory: port 1, usb:9-1.3, sdb diskseq 11, UUID 84682FAB682F9B46, /srv/nas/Movie; port 10, usb:9-1.4.4.4, sdc diskseq 18, UUID F60CA5DF0CA59ADF, /srv/nas/Movie--F60CA5DF0CA59ADF.
+
+Functional validation on this reference installation passed, including full VM shutdown/start. No implementation changes during validation. No VBUS or electrical cutoff claim; persistent spindle stop with hub powered requires explicit operator observation. HA-controlled mains power remains a separate integration task.
