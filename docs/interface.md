@@ -182,4 +182,4 @@ L'operatore ha confermato il mantenimento integrale dei nomi e delle semantiche 
 
 ## 5. Riferimento di validazione
 
-La suite Dash del commit di riferimento ha superato 89/89 casi su GitHub Actions Ubuntu 26.04 ([run 50643079119](https://github.com/massimilianonardi-ai/nas-usb/actions/runs/50643079119)): 68 precedenti + 21 lifecycle, sysfs/I/O simulati. Il collaudo hardware della 0.4.0 sulla VM non è ancora completato. BusyBox non è un requisito.
+La suite Dash del commit di riferimento ha superato 89/89 casi su GitHub Actions Ubuntu 26.04 ([run 50643079119](https://github.com/massimilianonardi-ai/nas-usb/actions/runs/50643079119)): 68 precedenti + 21 lifecycle, sysfs/I/O simulati. La suite ha superato 89/89 anche sulla VM di riferimento, con hash dei sorgenti verificati. Il collaudo funzionale fisico del 20 dicembre 2026 ha confermato le procedure, le protezioni e lo shutdown/startup completo con politica PCI. Per esiti, configurazione effettiva e limiti delle osservazioni energetiche vedere [hardware-shutdown.md](hardware-shutdown.md). BusyBox non è un requisito.
