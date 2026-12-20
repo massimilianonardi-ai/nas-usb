@@ -84,6 +84,8 @@ Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collision
 | enable, disable, standby, wake, mount, unmount, remount, rescan | sì | no |
 | help, version | sì | sì |
 
+Verifica fisica v0.4.0: con un filesystem occupato, `nas-usb stop` (wrapper di `systemctl stop`) ha restituito 0 mentre `ExecStopPost` ha restituito 1 e il servizio è entrato in stato `failed`. Il solo exit status dello stop non certifica il cleanup: controllare `nas-usb status`, `systemctl show nas-usb.service -p ActiveState -p Result` e il journal. In caso di cleanup incompleto non vengono eseguite le procedure di isolamento configurate.
+
 Start/stop delegano a systemctl; controllers non richiede config valida. Gli altri comandi operativi richiedono configurazione valida, root /srv/nas conforme e lock runtime. La sintassi errata è generalmente rifiutata con stato 2; errori operativi non-zero. I log di operazione/errori sono su stderr o journal systemd. I comandi non costituiscono un'API di output strutturato.
 
 ## 2. Procedure senza parametri
