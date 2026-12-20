@@ -100,7 +100,7 @@ Eseguire uno shutdown ordinato da Proxmox, verificare VM stopped e poi spegnere 
 
 ## Verifiche di sviluppo
 
-`sh -n` sugli script, test con Dash (68 casi della 0.3.2 più 21 nuovi casi di lifecycle; BusyBox non è un ambiente supportato) con sysfs simulato e mock delle operazioni di I/O. La unità systemd è invariata rispetto alla 0.2.1. I test automatici non eseguono mount o hdparm reali, né avvio/arresto della VM. La 0.4.0 richiede ancora il collaudo hardware delle nuove funzioni. I test possono essere ripetuti senza root con `sh test-nas-usb.sh`.
+`sh -n` sugli script, test con Dash (68 casi della 0.3.2 più 21 nuovi casi di lifecycle; BusyBox non è un ambiente supportato) con sysfs simulato e mock delle operazioni di I/O. La unità systemd è invariata rispetto alla 0.2.1. I test automatici non eseguono mount o hdparm reali, né avvio/arresto della VM. La 0.4.0 ha superato il collaudo funzionale sulla VM di riferimento il 20 dicembre 2026, inclusi i cicli start/stop e lo shutdown/startup completo con politica PCI. Vedi [evidenze e limiti delle osservazioni hardware](docs/hardware-shutdown.md#v040--reference-vm-validation-2026-12-20). I test possono essere ripetuti senza root con `sh test-nas-usb.sh`.
 
 ## Correzione 0.2.1
 
