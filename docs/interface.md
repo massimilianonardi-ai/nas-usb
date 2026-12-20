@@ -1,0 +1,183 @@
+# NAS-USB — riferimento delle interfacce v0.4.0
+
+Stato: interfaccia confermata dall'operatore, 2026-12-20.
+Implementazione di riferimento: commit c0734202e3a150e557fac78877dc16a68d2465a7.
+Questo documento descrive l'interfaccia effettivamente implementata, non nuove funzionalità.
+Il [README](../README.md) contiene installazione, architettura e indicazioni operative; le [prove hardware](hardware-shutdown.md) documentano la topologia e le evidenze sperimentali.
+
+## 1. CLI
+
+Sintassi generale: `nas-usb COMANDO [ARGOMENTI]`. Tutti i comandi operativi richiedono root; `-h`, `--help` e `--version` no. Il controller configurato delimita la gestione dei dischi dietro hub esterni; non vengono inclusi dischi virtuali, dischi direttamente collegati al controller o altri controller. Le operazioni root hub/PCI hanno invece ambito controller-wide e richiedono un controller dedicato.
+
+### Servizio e inventario
+
+| Comando | Comportamento |
+|---|---|
+| `start` | Wrapper di systemctl start nas-usb.service. Esegue on_start, rimuove i flag soft-disabled, attende startup_wait, sincronizza udev, scopre i dischi, monta i filesystem supportati in RO e imposta il timer ATA per i dischi attivati. Un errore di procedura interrompe lo startup prima del mount; gli errori di scan sono registrati, ma non rendono necessariamente fallito lo start. |
+| `stop` | Wrapper di systemctl stop nas-usb.service. Smonta in modo ordinato e applica on_stop. Default: cleanup e standby per disco, best effort sugli altri. Non arresta la VM. |
+| `status` | Mostra ActiveState systemd, dischi, diskseq, indirizzi USB, modalità e percorsi di mount, disabilitazioni e prenotazioni hard sleep/recovery. Con servizio inattivo mostra service-inactive per i dischi connessi. |
+| `list` | Inventario come status, senza riga ActiveState, con proprietà ID_FS_TYPE, ID_FS_LABEL e ID_FS_UUID in cache udev. Non è una scansione di nuove partizioni né un mount. |
+| `controllers` | Elenca nome kernel, diskseq e indirizzo PCI dei dischi dietro hub esterni, senza richiedere un controller già configurato. Non è un elenco generale dei controller PCI USB. |
+| `rescan` | Attende udev, scopre i dischi del controller configurato, monta RO i filesystem supportati non montati, applica il timer; esclude dischi soft-disabled e porte riservate. Può rimontare volumi smontati manualmente. Nessun hotplug automatico. |
+
+### Dischi e stato energetico
+
+| Comando | Comportamento |
+|---|---|
+| `enable DISK` | Riconnette un disco riservato se necessario verificandone il fingerprint, elimina il flag disabled dell'istanza corrente, attiva i filesystem supportati in RO se non già montati e imposta il timer. Non cambia la modalità di un mount esistente. |
+| `disable DISK` | Smonta i filesystem del disco, verifica assenza di mount, holder e swap, esegue hdparm -y, registra il soft-disable. USB resta attiva. Rescan non riattiva il disco fino a enable o start del servizio. |
+| `disable DISK --hard` | Identifica disco, porta foglia e peer reciproco, verifica bridge semplice e identità, registra fingerprint e prenotazione, smonta, esegue standby, disabilita prima il peer vuoto e poi la porta del disco, attende la scomparsa. Conserva la prenotazione se la transizione fallisce parzialmente. |
+| `standby DISK` | hdparm -y sul disco connesso, solo se tutti i suoi nodi sono inutilizzati (mount, swap, holder). Non smonta, non cambia flag disabled, non disconnette USB. |
+| `wake DISK` | Se in hard sleep, riabilita porta e peer (preferenza SuperSpeed), attende enumerazione, verifica identità e nuovo diskseq. Esegue hdparm --read-sector 0 sul disco, senza mount, preservando il soft-disable. Per disco già connesso esegue solo la lettura. |
+| `power DISK` | hdparm -C per disco connesso. Per porta riservata riporta hard-sleep, recovery-required o unavailable e stato ATA sconosciuto. Non esegue wake esplicito; il comportamento del bridge può variare. |
+
+| Operazione | Mount | USB | ATA | Flag logico |
+|---|---|---|---|---|
+| enable | attiva RO se non montato | attiva | timer | enabled |
+| disable | smonta | attiva | standby | disabled |
+| disable --hard | smonta | disattiva porta e peer | standby prima della disconnessione | disabled + prenotazione |
+| standby | invariato (deve essere smontato) | invariata | standby | invariato |
+| wake | non monta | riattiva se riservata | lettura settore 0 | conserva disabled |
+
+### Filesystem
+
+| Comando | Comportamento |
+|---|---|
+| `mount VOLUME` | Monta in RO un singolo filesystem supportato. Rifiuta disco disabilitato o mount estraneo. Può essere una partizione o un filesystem direttamente sul disco senza tabella partizioni. |
+| `unmount VOLUME` | Smonta un singolo filesystem gestito. Non esegue standby né cambia flag disabled. |
+| `remount VOLUME ro\|rw` | Smonta e rimonta con la modalità richiesta, sul medesimo percorso; se fallisce tenta il ripristino della modalità precedente. |
+| `remount DISK ro\|rw` | Applica la modalità a tutti i filesystem supportati del disco; verifica prima che tutti siano già montati e di proprietà NAS-USB. Non è atomico tra volumi. |
+
+Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collisioni risolte con suffisso UUID/nome kernel. Nessuna modifica alla politica dei nomi. Directory non montate mode 000. Supporto ext2/3/4, XFS, NTFS (ntfs3), exFAT, FAT. RO iniziale, ext3/4 noload e XFS norecovery; nessun fsck, formattazione, lazy/force unmount. Mount RO non è protezione hardware contro le scritture.
+
+### Recovery e manutenzione
+
+| Comando | Comportamento |
+|---|---|
+| `release usb:PORT` | Abbandona esplicitamente la prenotazione hard sleep/recovery; verifica la topologia, riabilita porta e peer e rimuove il record dopo il successo. Non richiede corrispondenza del fingerprint, non monta e non invia comandi ATA. Utile per sostituzione intenzionale del disco. |
+| `release --stale` | Rimuove record di mount senza mount sul percorso o sotto di esso, e flag disabled di dischi scomparsi o con diskseq diverso. Preserva mount attivi, directory, flag validi, prenotazioni hard sleep e drop-in systemd. Non modifica dati dei dischi. |
+
+### Procedure e informazioni
+
+| Comando | Comportamento |
+|---|---|
+| `procedure NAME` | Esegue esattamente una delle otto procedure della sezione 2, senza argomenti aggiuntivi, anche a servizio fermo. Non modifica lo stato systemd e non monta direttamente. |
+| `-h`, `--help` | Mostra la sintassi CLI. |
+| `--version` | Stampa la versione. |
+
+`_start` e `_stop` sono entrypoint interni systemd, non comandi pubblici per l'operatore.
+
+### Identificatori
+
+- Disco: nome kernel (es. sdb), device path (/dev/sdb), posizione USB (usb:9-1.3, solo esempio) oppure label/UUID direttamente associati al nodo disco.
+- Volume: nome kernel (es. sdb1), device path (/dev/sdb1), label o UUID univoci del filesystem. Il volume può coincidere con il nodo disco.
+- Le label/UUID sono lette da udev in cache. Un identificatore che ha sintassi di nome kernel è riservato alla ricerca per nome kernel.
+- I comandi per disco non risalgono automaticamente da label/UUID di una partizione al suo disco padre; usare il nome del disco o l'identificatore USB.
+- Un target USB identifica la posizione, non l'identità permanente del disco. È ammesso anche il peer reciproco non ambiguo. Per un disco disconnesso serve la prenotazione; usare il target USB per wake/enable/power/release, non il vecchio nome kernel.
+- Mount/unmount non accettano target USB; remount del disco intero connesso sì. Target sconosciuti o ambigui sono rifiutati.
+
+### Disponibilità
+
+| Comandi | Servizio attivo | Servizio fermo |
+|---|---|---|
+| start, stop, controllers, list, status, power, release, procedure | sì | sì |
+| enable, disable, standby, wake, mount, unmount, remount, rescan | sì | no |
+| help, version | sì | sì |
+
+Start/stop delegano a systemctl; controllers non richiede config valida. Gli altri comandi operativi richiedono configurazione valida, root /srv/nas conforme e lock runtime. La sintassi errata è generalmente rifiutata con stato 2; errori operativi non-zero. I log di operazione/errori sono su stderr o journal systemd. I comandi non costituiscono un'API di output strutturato.
+
+## 2. Procedure senza parametri
+
+| Nome | Livello | Descrizione |
+|---|---|---|
+| none | nessuno | Nessuna operazione opzionale. Start e stop conservano discovery/mount e unmount. |
+| standby-all | ATA | Esegue standby_disk su tutti i dischi gestiti e connessi, verificando identità e assenza di mount/swap/holder. Non smonta direttamente e non cambia i flag. Salta i dischi già disconnessi e rifiuta i dispositivi connessi su porte riservate. |
+| hard-sleep-all | disco/USB | Riutilizza hard_disable per ciascun disco gestito connesso: fingerprint, unmount, standby, flag disabled, prenotazione, disabilitazione porta foglia e peer, verifica scomparsa. Non disabilita le porte vuote o le porte di cascata. |
+| wake-all | disco/USB + ATA | Riconnette le prenotazioni hard sleep con verifica identità; poi esegue wake ATA sui dischi gestiti connessi. Non monta, non cancella i flag disabled. Mantiene i record di recovery se il riconoscimento fallisce. |
+| usb-root-disable | root hub | Individua le porte root del PCI configurato, verifica peer esposti e sicurezza globale, scrive disable=1 prima sulle porte SuperSpeed e poi sulle restanti. Disconnette gli hub e i dispositivi sottostanti, lasciando controller e root hub presenti. Nessuno standby/unmount implicito. |
+| usb-root-enable | root hub | Inverso: disable=0 con preferenza SuperSpeed; permette enumerazione degli hub/dischi, senza mount o lettura ATA esplicita. |
+| pci-unbind | PCI/xHCI | Scrive il BDF configurato in /sys/bus/pci/drivers/xhci_hcd/unbind; verifica scomparsa del collegamento al driver. Root hub e sottotopologia scompaiono. Non rimuove il PCI, non effettua reset o transizioni D3 esplicite. |
+| pci-bind | PCI/xHCI | Scrive il BDF configurato in /sys/bus/pci/drivers/xhci_hcd/bind e verifica il driver; il kernel può enumerare di nuovo i bus. Nessun mount implicito. |
+
+Le procedure bulk tentano i diversi dischi anche se uno fallisce e restituiscono errore aggregato. Le operazioni controller-wide che cambiano stato richiedono assenza di mount residui, mount/swap/holder, dischi non gestiti, interfacce non hub/storage e prenotazioni hard sleep. Non combinare livelli di isolamento alternativi senza risolvere le prenotazioni; i percorsi USB potrebbero cambiare dopo una reinizializzazione. Root e PCI sono idempotenti quando già nello stato richiesto; eventuali transizioni parziali restano osservabili. Non implicano interruzione elettrica VBUS verificata.
+
+### Ambito dell'isolamento
+
+| Elemento | standby-all | hard-sleep-all | usb-root-disable | pci-unbind |
+|---|---|---|---|---|
+| Dischi interessati connessi | sì | no | no | no |
+| Hub esterni connessi | sì | sì | no | no |
+| Root hub presenti | sì | sì | sì | no |
+| Driver PCI collegato | sì | sì | sì | no |
+| PCI presente | sì | sì | sì | sì |
+| Standby ATA esplicito | sì | sì | no | no |
+| Prenotazioni per disco | no | sì | no | no |
+
+### Eventi e sequenze
+
+Solo start e stop. I valori on_start e on_stop sono sequenze non vuote di nomi noti, separate da spazi, validate come dati prima dell'esecuzione. Nessun parametro per le procedure, nessun eval o codice shell. L'errore di una procedura interrompe la sequenza; non esiste rollback automatico.
+
+- Start: on_start -> reset soft-disable -> startup_wait -> udev settle/discovery -> mount RO -> timer. I mount vengono tentati disco per disco; un errore dello scan viene registrato. Un errore di on_start blocca il mount.
+- Stop: unmount e verifica cleanup -> on_stop. Se cleanup incompleto non esegue la sequenza personalizzata. Caso particolare del default standby-all: preserva la sequenza originale unmount/standby per disco e tenta anche gli altri dischi in caso di errore. Un errore del servizio non impedisce necessariamente lo shutdown della VM. ExecStopPost può essere eseguito anche dopo startup fallito.
+- Manuale: procedure NAME esegue solo la procedura richiesta, non le operazioni implicite dell'evento. Ad esempio standby-all rifiuta un disco ancora montato.
+
+Strategie alternative:
+
+| Strategia | on_start | on_stop |
+|---|---|---|
+| Default | none | standby-all |
+| Nessuna procedura energetica aggiuntiva | none | none |
+| Hard sleep per disco | wake-all | hard-sleep-all |
+| Isolamento root hub | usb-root-enable | standby-all usb-root-disable |
+| Isolamento PCI | pci-bind | standby-all pci-unbind |
+
+La seconda strategia continua a montare/smontare i dischi; non equivale a servizio NAS-USB totalmente disabilitato. Il timer automatico resta configurato separatamente.
+
+## 3. Configurazione
+
+File /etc/nas-usb/nas-usb.conf, formato key=value, non eseguito come shell. Le chiavi sconosciute vengono rifiutate; righe vuote e commenti che iniziano con # sono ignorati. L'installer non sovrascrive un file già presente.
+
+| Chiave | Default | Valori e significato |
+|---|---|---|
+| controller | nessuno, obbligatorio | BDF PCI USB nel guest (es. 0000:01:00.0); classe 0x0c03. PCI bind/unbind specifico per xHCI. |
+| startup_wait | 15 | 0–60 secondi dopo on_start, prima della discovery; segue udev settle. |
+| standby_minutes | 30 | 0 (timer automatico disabilitato), 1–20, 30, 60, 90, 120 minuti. Non disabilita standby esplicito. Firmware/bridge possono avere comportamento diverso. |
+| gid | 0 | ID numerico gruppo, 0–2147483647; per NTFS/FAT/exFAT. Ext/XFS mantengono permessi nativi. |
+| wake_timeout | 30 | 1–300 secondi di polling per ricomparsa/scomparsa hard sleep, non durata totale dell'operazione. |
+| on_start | none | Sequenza della sezione 2. |
+| on_stop | standby-all | Sequenza della sezione 2. |
+
+Esempio default per la VM di riferimento:
+
+```ini
+controller=0000:01:00.0
+startup_wait=15
+standby_minutes=30
+gid=0
+wake_timeout=30
+on_start=none
+on_stop=standby-all
+```
+
+Gli ultimi due parametri possono essere omessi nei file di configurazione precedenti: valgono i default.
+
+### Costanti interne (non sono parametri)
+
+| Elemento | Valore |
+|---|---|
+| Mount root | /srv/nas, root:root, 0755 |
+| Runtime | /run/nas-usb (mounts, disabled, hard, lock) |
+| Mount iniziale | RO |
+| Timeout singolo comando run | 45 s, kill grace 3 s |
+| Timeout systemd start/stop | 900 s ciascuno |
+| Lock durante stop | 60 s; altre operazioni non bloccanti |
+| udev settle | 20 s |
+| Persistenza | soft-disable fino a start, hard record nello stesso boot, nessun inventario persistente |
+
+## 4. Decisione di consolidamento
+
+L'operatore ha confermato il mantenimento integrale dei nomi e delle semantiche della 0.4.0. Le rinomine esplorate (power-status, cleanup, disks-*, pci_controller, startup_wait_seconds, mount_gid, usb_timeout_seconds) non sono approvate né implementate. Non sono alias o chiavi accettate. Nessun nuovo comando, parametro, refactoring o modifica alla logica. L'interfaccia è congelata per il collaudo; la fase seguente è esclusivamente la validazione sulla VM, salvo correzione di difetti effettivamente rilevati.
+
+## 5. Riferimento di validazione
+
+La suite Dash del commit di riferimento ha superato 89/89 casi su GitHub Actions Ubuntu 26.04 ([run 50643079119](https://github.com/massimilianonardi-ai/nas-usb/actions/runs/50643079119)): 68 precedenti + 21 lifecycle, sysfs/I/O simulati. Il collaudo hardware della 0.4.0 sulla VM non è ancora completato. BusyBox non è un requisito.

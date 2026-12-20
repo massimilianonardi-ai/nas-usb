@@ -33,6 +33,8 @@ Indirizzo PCI esemplificativo: usare quello visto **nel guest**. `controllers` m
 
 ## CLI
 
+Per il riferimento dettagliato consolidato di CLI, procedure, configurazione, identificatori e semantica degli eventi, vedere [docs/interface.md](docs/interface.md). I nomi e i comportamenti della 0.4.0 sono confermati senza rinomine.
+
 | Comando | Comportamento |
 |---|---|
 | `controllers` | Scoperta dei controller con dischi dietro hub |
