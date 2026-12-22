@@ -1,0 +1,29 @@
+name: NAS-USB hotplug candidate validation
+on:
+  push:
+    branches: [validation/hotplug-0.5.0]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        run: |
+          git clone https://github.com/massimilianonardi-ai/nas-usb.git candidate
+          git -C candidate checkout --detach 9542a7bae2199b6bcc3f7954e7cded12e48e0521
+          git -C candidate rev-parse HEAD
+      - name: Shell syntax and simulated regression suite
+        working-directory: candidate
+        run: |
+          sh -n nas-usb
+          sh -n install.sh
+          sh -n test-nas-usb.sh
+          dash test-nas-usb.sh
+      - name: Validate udev and systemd configuration syntax
+        working-directory: candidate
+        run: |
+          udevadm verify 90-nas-usb.rules
+          sudo install -m 0755 nas-usb /usr/local/sbin/nas-usb
+          systemd-analyze verify ./nas-usb.service ./nas-usb-hotplug@.service
