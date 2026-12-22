@@ -715,5 +715,126 @@ hotplug_bad_instance() {
     ! main _hotplug sda1 && ! main _hotplug 'sda1-41;bad' && [ ! -s "$T/hcase/commands" ]
 }
 check 'malformed hotplug instance rejected' hotplug_bad_instance
+# Real directory operations; simulated mount I/O and disk identity.
+cleanup_fixture()
+{
+    hard_fixture
+    run()
+    {
+        printf '%s\n' "$*" >> "$T/hcase/commands"
+        case $1 in
+            umount)
+                [ "${FAIL_UNMOUNT:-no}" = no ] || return 1
+                printf '1 0 0:1 / / rw - rootfs rootfs rw\n' > "$MI"
+                ;;
+            hdparm) :;;
+            *) return 1;;
+        esac
+    }
+}
+cleanup_owned()
+{
+    cleanup_fixture
+    create_mountpoint "$ROOT/film" &&
+    [ -f "$RUN/dirs/film" ] &&
+    unmount_volume sda 41 sda1 &&
+    [ ! -e "$ROOT/film" ] && [ ! -e "$RUN/dirs/film" ] &&
+    [ ! -f "$RUN/mounts/film" ]
+}
+check 'unmount removes only directory created by NAS-USB' cleanup_owned
+cleanup_foreign()
+{
+    cleanup_fixture
+    mkdir -m 000 "$ROOT/film"
+    unmount_volume sda 41 sda1 && [ -d "$ROOT/film" ] &&
+    [ ! -e "$RUN/dirs/film" ] && [ ! -e "$RUN/mounts/film" ]
+}
+check 'unmount preserves pre-existing empty directory' cleanup_foreign
+cleanup_busy()
+{
+    cleanup_fixture
+    create_mountpoint "$ROOT/film" || return 1
+    FAIL_UNMOUNT=yes
+    ! deactivate_disk sda 41 && [ -d "$ROOT/film" ] &&
+    [ -f "$RUN/dirs/film" ] && [ -f "$RUN/mounts/film" ] &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'busy unmount preserves directory and record; no standby' cleanup_busy
+cleanup_nonempty()
+{
+    cleanup_fixture
+    create_mountpoint "$ROOT/film" || return 1
+    chmod 700 "$ROOT/film"
+    touch "$ROOT/film/local-file"
+    deactivate_disk sda 41 && [ -f "$ROOT/film/local-file" ] &&
+    [ -f "$RUN/dirs/film" ] && [ ! -f "$RUN/mounts/film" ] &&
+    grep -q '^hdparm -y' "$T/hcase/commands"
+}
+check 'nonempty owned directory preserved, safe standby still performed' cleanup_nonempty
+cleanup_replaced()
+{
+    cleanup_fixture
+    create_mountpoint "$ROOT/film" || return 1
+    mv "$ROOT/film" "$ROOT/original"
+    mkdir -m 000 "$ROOT/film"
+    unmount_volume sda 41 sda1 && [ -d "$ROOT/film" ] && [ -d "$ROOT/original" ]
+}
+check 'replaced directory never deleted using old provenance' cleanup_replaced
+cleanup_link()
+{
+    cleanup_fixture
+    create_mountpoint "$ROOT/film" || return 1
+    mv "$ROOT/film" "$ROOT/original"
+    ln -s "$ROOT/original" "$ROOT/film"
+    unmount_volume sda 41 sda1 && [ -L "$ROOT/film" ] && [ -d "$ROOT/original" ]
+}
+check 'replacement symlink never followed or removed' cleanup_link
+cleanup_nested()
+{
+    cleanup_fixture
+    create_mountpoint "$ROOT/film" || return 1
+    printf '11 10 8:2 / %s/film/child ro - ext4 /dev/other ro\n' "$ROOT" >> "$MI"
+    ! unmount_volume sda 41 sda1 && [ -d "$ROOT/film" ] && [ ! -s "$T/hcase/commands" ]
+}
+check 'nested mount prevents unmount and cleanup' cleanup_nested
+cleanup_mountinfo()
+{
+    cleanup_fixture
+    create_mountpoint "$ROOT/film" || return 1
+    : > "$MI"
+    remove_mountpoint "$ROOT/film" && [ -d "$ROOT/film" ] &&
+    rm "$MI" && remove_mountpoint "$ROOT/film" && [ -d "$ROOT/film" ]
+}
+check 'missing or empty mountinfo prevents directory deletion' cleanup_mountinfo
+cleanup_mode()
+{
+    cleanup_fixture
+    create_mountpoint "$ROOT/film" || return 1
+    mount_volume()
+    {
+        [ "$5" = "$ROOT/film" ] && [ -d "$5" ] &&
+        [ "$(stat -c '%d:%i:%w' -- "$5")" = "$(cat "$RUN/dirs/film")" ] || return 1
+        [ "${FAIL_RW:-no}:$4" != yes:rw ] || return 1
+        record "$1" "$2" "$3" > "$RUN/mounts/film"
+        printf '10 1 8:1 / %s %s - ext4 /dev/sda1 %s\n' "$5" "$4" "$4" >> "$MI"
+    }
+}
+cleanup_remount()
+{
+    cleanup_mode || return 1
+    change_volume sda 41 sda1 rw &&
+    [ "$(mode "$ROOT/film")" = rw ] && [ -d "$ROOT/film" ] &&
+    unmount_volume sda 41 sda1 && [ ! -e "$ROOT/film" ]
+}
+check 'RO/RW transition preserves directory and identity until final unmount' cleanup_remount
+cleanup_restore()
+{
+    cleanup_mode || return 1
+    FAIL_RW=yes
+    ! change_volume sda 41 sda1 rw &&
+    [ "$(mode "$ROOT/film")" = ro ] && [ -d "$ROOT/film" ] &&
+    unmount_volume sda 41 sda1 && [ ! -e "$ROOT/film" ]
+}
+check 'failed mode change restores original path and cleanup provenance' cleanup_restore
 printf '%s passed, %s failed\n' "$pass" "$fail_count"
 [ "$fail_count" = 0 ]

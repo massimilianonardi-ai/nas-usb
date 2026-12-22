@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.5.0
+VERSION=0.5.1
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -155,6 +155,66 @@ choose_path() (
     fi
     printf '%s\n' "$path"
 )
+# Record only directories actually created here, not pre-existing mountpoints.
+# Birth time guards against reuse of a removed directory's inode.
+create_mountpoint()
+(
+    mkdir -m 000 -- "$1" || exit 1
+    marker=$RUN/dirs/${1##*/}
+    if ! mkdir -p "$RUN/dirs"; then
+        log "Cannot record created mountpoint: $1"
+        exit 0
+    fi
+    if ! dir_id=$(stat -c '%d:%i:%w' -- "$1"); then
+        log "Cannot identify created mountpoint: $1"
+        exit 0
+    fi
+    case $dir_id in
+        ''|*:-) log "Mountpoint creation identity unavailable: $1"; exit 0;;
+    esac
+    if ! printf '%s\n' "$dir_id" > "$marker"; then
+        log "Cannot save mountpoint identity: $1"
+    fi
+)
+# Best effort after successful unmount; never prevent safe standby.
+remove_mountpoint()
+(
+    case $1 in "$ROOT"/*) name=${1#"$ROOT"/};; *) exit 0;; esac
+    case $name in ''|.|..|*/*|*[!A-Za-z0-9._-]*) exit 0;; esac
+    marker=$RUN/dirs/$name
+    [ -f "$marker" ] && [ ! -L "$marker" ] || exit 0
+    state=$(awk -v p="$1" '$5==p || index($5,p "/")==1 {found=1} END{if (NR>0) print (found ? "occupied" : "clear")}' "$MI") || state=
+    if [ "$state" != clear ]; then
+        log "Mountpoint cleanup skipped: mount state not clear: $1"
+        exit 0
+    fi
+    if [ -L "$1" ] || [ ! -d "$1" ]; then
+        log "Mountpoint directory absent or replaced: $1"
+        exit 0
+    fi
+    if ! dir_id=$(stat -c '%d:%i:%w' -- "$1"); then
+        log "Cannot identify unmounted directory: $1"
+        exit 0
+    fi
+    saved=$(cat -- "$marker") || {
+        log "Cannot read mountpoint identity: $1"
+        exit 0
+    }
+    case $saved in
+        ''|*:-) log "Mountpoint directory identity unavailable: $1"; exit 0;;
+    esac
+    if [ "$dir_id" != "$saved" ]; then
+        log "Mountpoint directory identity changed: $1"
+        exit 0
+    fi
+    if ! rmdir -- "$1"; then
+        log "Unmounted, but mountpoint directory retained: $1"
+        exit 0
+    fi
+    rm -f -- "$marker" || log "Cannot remove mountpoint identity record: $1"
+    log "Removed mountpoint directory: $1"
+)
+
 mount_volume() (
     verify "$1" "$2" "$3" || exit 1
     fs=$(probe "$3" TYPE) && supported "$fs" || { fail "Unsupported filesystem: $3"; exit 1; }
@@ -173,7 +233,7 @@ mount_volume() (
     case $name in ''|.|..|*/*|*[!A-Za-z0-9._-]*) exit 1;; esac
     [ ! -L "$path" ] && ! occupied "$path" || { fail "Occupied/unsafe mountpoint: $path"; exit 1; }
     if [ -f "$RUN/mounts/$name" ] && ! owned "$1" "$2" "$3" "$path"; then fail "Reserved mountpoint: $path"; exit 1; fi
-    if ! ls -d -- "$path" >/dev/null 2>&1; then mkdir -m 000 "$path" || exit 1; fi
+    if ! ls -d -- "$path" >/dev/null 2>&1; then create_mountpoint "$path" || exit 1; fi
     [ -d "$path" ] && [ "$(stat -c %u "$path")" = 0 ] && [ -z "$(ls -A "$path")" ] || { fail "Unsafe/nonempty mountpoint: $path"; exit 1; }
     chmod 000 "$path" || exit 1
     unit=$(systemd-escape --path --suffix=mount "$path") || exit 1
@@ -203,6 +263,8 @@ unmount_volume() (
     [ -z "$(mounts "$3")" ] && ! occupied "$path" || { fail "Still mounted: $3"; exit 1; }
     rm -f "$RUN/mounts/${path##*/}" || exit 1
     log "Unmounted $path"
+    # A mode change immediately reuses this directory and its provenance.
+    if [ "${4:-}" != keep-directory ]; then remove_mountpoint "$path"; fi
 )
 standby_disk() (
     verify "$1" "$2" "$1" || exit 1
@@ -233,7 +295,7 @@ change_volume() (
     path=$(mounts "$3") && owned "$1" "$2" "$3" "$path" || { fail "Not mounted by nas-usb: $3"; exit 1; }
     old=$(mode "$path") || exit 1
     [ "$old" != "$4" ] || exit 0
-    unmount_volume "$1" "$2" "$3" || exit 1
+    unmount_volume "$1" "$2" "$3" keep-directory || exit 1
     if ! mount_volume "$1" "$2" "$3" "$4" "$path"; then
         log 'Mode change failed; attempting restore'
         if ! occupied "$path"; then mount_volume "$1" "$2" "$3" "$old" "$path" || log 'Restore failed'; fi

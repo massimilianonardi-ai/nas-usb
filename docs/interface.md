@@ -1,4 +1,4 @@
-# NAS-USB — riferimento delle interfacce v0.5.0
+# NAS-USB — riferimento delle interfacce v0.5.1
 
 Stato: hotplug automatico approvato 2026-12-22; collaudo reale da completare.
 Baseline fisicamente validata: v0.4.0, commit c0734202e3a150e557fac78877dc16a68d2465a7.
@@ -44,11 +44,11 @@ Sintassi generale: `nas-usb COMANDO [ARGOMENTI]`. Tutti i comandi operativi rich
 | Comando | Comportamento |
 |---|---|
 | `mount VOLUME` | Monta in RO un singolo filesystem supportato. Rifiuta disco disabilitato o mount estraneo. Può essere una partizione o un filesystem direttamente sul disco senza tabella partizioni. |
-| `unmount VOLUME` | Smonta un singolo filesystem gestito. Non esegue standby né cambia flag disabled. |
+| `unmount VOLUME` | Smonta un singolo filesystem gestito; rimuove con rmdir solo il mountpoint vuoto creato e riconosciuto da NAS-USB. Non esegue standby né cambia flag disabled. |
 | `remount VOLUME ro\|rw` | Smonta e rimonta con la modalità richiesta, sul medesimo percorso; se fallisce tenta il ripristino della modalità precedente. |
 | `remount DISK ro\|rw` | Applica la modalità a tutti i filesystem supportati del disco; verifica prima che tutti siano già montati e di proprietà NAS-USB. Non è atomico tra volumi. |
 
-Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collisioni risolte con suffisso UUID/nome kernel. Nessuna modifica alla politica dei nomi. Directory non montate mode 000. Supporto ext2/3/4, XFS, NTFS (ntfs3), exFAT, FAT. RO iniziale, ext3/4 noload e XFS norecovery; nessun fsck, formattazione, lazy/force unmount. Mount RO non è protezione hardware contro le scritture.
+Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collisioni risolte con suffisso UUID/nome kernel. Nessuna modifica alla politica dei nomi. Directory preparate mode 000. Dalla 0.5.1, dopo unmount riuscito (anche disable, hard sleep, stop), rmdir elimina soltanto directory create da NAS-USB con identità registrata e verificata (device/inode/data creazione), senza mount o discendenti montati. Le directory preesistenti, sostituite, non vuote o non verificabili restano; un errore di sola pulizia non blocca lo standby dopo unmount riuscito. Nessuna pulizia generale, nessuna cancellazione ricorsiva. I record sono temporanei per il boot corrente, non retroattivi; remount conserva directory e percorso anche durante il rollback. Supporto ext2/3/4, XFS, NTFS (ntfs3), exFAT, FAT. RO iniziale, ext3/4 noload e XFS norecovery; nessun fsck, formattazione, lazy/force unmount. Mount RO non è protezione hardware contro le scritture.
 
 ### Recovery e manutenzione
 
@@ -168,7 +168,7 @@ Gli ultimi due parametri possono essere omessi nei file di configurazione preced
 | Elemento | Valore |
 |---|---|
 | Mount root | /srv/nas, root:root, 0755 |
-| Runtime | /run/nas-usb (mounts, disabled, hard, lock) |
+| Runtime | /run/nas-usb (mounts, dirs, disabled, hard, lock) |
 | Mount iniziale | RO |
 | Timeout singolo comando run | 45 s, kill grace 3 s |
 | Timeout systemd start/stop | 900 s ciascuno |
@@ -178,7 +178,7 @@ Gli ultimi due parametri possono essere omessi nei file di configurazione preced
 
 ## 4. Decisione di consolidamento
 
-L'operatore ha confermato il mantenimento integrale dei nomi e delle semantiche della 0.4.0. Le rinomine esplorate (power-status, cleanup, disks-*, pci_controller, startup_wait_seconds, mount_gid, usb_timeout_seconds) non sono approvate né implementate. Non sono alias o chiavi accettate. La 0.5.0 aggiunge solo l'automount su evento add approvato; nessun nuovo comando pubblico o parametro.
+L'operatore ha confermato il mantenimento integrale dei nomi e delle semantiche della 0.4.0. Le rinomine esplorate (power-status, cleanup, disks-*, pci_controller, startup_wait_seconds, mount_gid, usb_timeout_seconds) non sono approvate né implementate. Non sono alias o chiavi accettate. La 0.5.0 aggiunge l'automount su evento add approvato; la 0.5.1 aggiunge la rimozione delle sole directory create e riconosciute da NAS-USB dopo unmount riuscito. Nessun nuovo comando pubblico o parametro.
 
 ## 5. Riferimento di validazione
 

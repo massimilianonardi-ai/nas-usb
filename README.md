@@ -1,4 +1,4 @@
-# NAS-USB 0.5.0 — implementazione POSIX shell
+# NAS-USB 0.5.1 — implementazione POSIX shell
 
 Sostituisce integralmente la versione Python 0.1.0. Il programma, l'installer e i test sono script `#!/bin/sh` con sintassi POSIX; nessuna dipendenza da Python, Bash, jq, librerie aggiuntive o interpreti applicativi. Gli strumenti Linux usati (systemd, udev, sysfs, util-linux, GNU coreutils, hdparm) sono volutamente specifici della piattaforma. Non è un software portabile su altri kernel.
 
@@ -35,7 +35,7 @@ Indirizzo PCI esemplificativo: usare quello visto **nel guest**. `controllers` m
 
 L'installer installa `90-nas-usb.rules` e `nas-usb-hotplug@.service` e ricarica udev e systemd, senza generare eventi sintetici. Il normale evento add USB con filesystem identificato avvia un oneshot con nome volume e diskseq. Sotto il lock esistente (attesa massima 600 secondi), NAS-USB verifica servizio attivo, controller/hub, identità, disabilitazioni e prenotazioni. Monta solo il nuovo volume in RO con le funzioni esistenti e imposta il timer ATA del disco. Un volume già montato non viene sondato o rimontato. After e PartOf coordinano il servizio temporaneo con NAS-USB, senza avviarlo implicitamente.
 
-Il riconoscimento del filesystem deve avvenire nell'evento add; per errori o eventi mancati resta disponibile rescan manuale. Un release della porta può generare un normale add e quindi automount. Disable resta il comando di espulsione sicura. Nessuna modifica alle directory residue, ai permessi o alle verifiche hard sleep.
+Il riconoscimento del filesystem deve avvenire nell'evento add; per errori o eventi mancati resta disponibile rescan manuale. Un release della porta può generare un normale add e quindi automount. Disable resta il comando di espulsione sicura. Nessuna modifica ai permessi o alle verifiche hard sleep.
 
 ```sh
 sudo journalctl -b -u 'nas-usb-hotplug@*.service' --no-pager
@@ -43,6 +43,10 @@ sudo nas-usb status
 ```
 
 Collaudo con dischi di prova: collegamento a servizio attivo senza rescan, più partizioni e dischi, disable e reinserimento, servizio fermo, startup/shutdown e propagazione ai container. Le prove simulate non verificano il comportamento udev/systemd e l'hardware reale.
+
+## Mountpoint temporanei (0.5.1)
+
+Dopo uno smontaggio riuscito (unmount, disable, hard sleep o stop), NAS-USB rimuove con `rmdir` soltanto la directory vuota che ha creato e di cui conserva l'identità (device, inode e data di creazione) in `/run/nas-usb/dirs/`. Una directory preesistente non viene acquisita come proprietà NAS-USB solo perché utilizzata come mountpoint. Se l'identità non è disponibile o non corrisponde, il percorso è un symlink, contiene dati, mount o riferimenti che impediscono la rimozione, la directory resta. Un errore di sola rimozione viene segnalato ma non impedisce lo standby dopo unmount riuscito. Il cambio RO/RW mantiene directory e percorso anche durante il tentativo di ripristino. La conoscenza delle directory è limitata al boot corrente; dopo perdita del record non si cancella. Nessuna scansione o pulizia generale di /srv/nas, nessun cambiamento ai drop-in systemd. Le directory delle versioni precedenti restano fino a intervento esplicito dell'operatore.
 
 ## CLI
 
