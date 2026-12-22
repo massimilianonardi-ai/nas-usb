@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.5.3
+VERSION=0.5.4
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -117,9 +117,20 @@ options() (
 )
 mounts() (
     mm=$(cat "$SYS/class/block/$1/dev") || exit 1
-    awk -v mm="$mm" '$3==mm {print $5}' "$MI"
+    awk -v mm="$mm" '$3==mm {print $5} END{if(NR==0) exit 2}' "$MI"
 )
-occupied() { awk -v p="$1" '$5==p || index($5,p "/")==1 {found=1} END{exit !found}' "$MI"; }
+occupied() (
+    state=$(awk -v p="$1" '$5==p || index($5,p "/")==1 {found=1} END{if(NR) print (found ? "occupied" : "clear")}' "$MI") || exit 0
+    [ "$state" != clear ]
+)
+# Any residual NAS mount, even from a disappeared device, prevents isolation.
+nas_mounts_clear() (
+    paths=$(awk -v p="$ROOT" '$5==p || index($5,p "/")==1 {print $5} END{if(NR==0) exit 2}' "$MI") || {
+        fail 'Cannot inspect NAS mounts'
+        exit 1
+    }
+    [ -z "$paths" ] || { fail "Residual NAS mounts: $paths"; exit 2; }
+)
 mode() { awk -v p="$1" '$5==p {n++; m=($6 ~ /(^|,)ro(,|$)/ ? "ro" : "rw")} END{if(n==1) print m; else exit 1}' "$MI"; }
 unused_node() (
     m=$(mounts "$1") || exit 1
@@ -131,16 +142,23 @@ unused_node() (
         [ "$(readlink -f "$dev")" != "/dev/$1" ] || { fail "$1 is swap"; exit 1; }
     done < "$SWAPS"
 )
-record() (
-    id=$(identity "$1" "$2" "$3") || exit 1
-    printf '%s\n%s\n' "$id" "$2"
-)
-owned() (
-    case $4 in "$ROOT"/*) name=${4#"$ROOT"/};; *) exit 1;; esac
-    case $name in ''|*/*|*[!A-Za-z0-9._-]*) exit 1;; esac
-    [ -f "$RUN/mounts/$name" ] || exit 1
-    rec=$(record "$1" "$2" "$3") || exit 1
-    [ "$(cat "$RUN/mounts/$name")" = "$rec" ]
+# A managed mount is a current in-scope block filesystem at a direct NAS path.
+# No record of who mounted it is needed.
+managed_mount() (
+    verify "$1" "$2" "$3" || exit 1
+    case $4 in "$ROOT"/*) name=${4#"$ROOT"/};; *) exit 2;; esac
+    case $name in ''|.|..|*/*|*[!A-Za-z0-9._-]*) exit 3;; esac
+    [ "$(mounts "$3")" = "$4" ] || exit 4
+    mm=$(cat "$SYS/class/block/$3/dev") || exit 5
+    awk -v p="$4" -v mm="$mm" '
+        $5==p {n++; if($3==mm && $4=="/") {
+            for(i=7;i<=NF;i++) if($i=="-") {
+                if($(i+1) ~ /^(ext2|ext3|ext4|xfs|ntfs3|ntfs|exfat|vfat)$/) ok=1
+                break
+            }
+        }}
+        END {exit !(n==1 && ok)}
+    ' "$MI"
 )
 choose_path() (
     label=$(probe "$3" LABEL 2>/dev/null) || label=
@@ -148,13 +166,14 @@ choose_path() (
     name=$(safe_name "${label:-${uuid:-$3}}")
     [ -n "$name" ] || name=$3
     path=$ROOT/$name
-    if occupied "$path" || { [ -f "$RUN/mounts/$name" ] && ! owned "$1" "$2" "$3" "$path"; }; then
+    if occupied "$path"; then
         suffix=$(safe_name "${uuid:-$3}"); [ -n "$suffix" ] || suffix=$3
         path=$path--$suffix
-        if occupied "$path" || { [ -f "$RUN/mounts/${path##*/}" ] && ! owned "$1" "$2" "$3" "$path"; }; then path=$path--$3; fi
+        if occupied "$path"; then path=$path--$3; fi
     fi
     printf '%s\n' "$path"
 )
+
 mount_volume() (
     verify "$1" "$2" "$3" || exit 1
     fs=$(probe "$3" TYPE) && supported "$fs" || { fail "Unsupported filesystem: $3"; exit 1; }
@@ -163,7 +182,7 @@ mount_volume() (
     fi
     old=$(mounts "$3") || exit 1
     if [ -n "$old" ]; then
-        owned "$1" "$2" "$3" "$old" || { fail "Foreign/multiple mounts: $3"; exit 1; }
+        managed_mount "$1" "$2" "$3" "$old" || { fail "Foreign/multiple mounts: $3"; exit 1; }
         log "Already mounted: $old"; exit 0
     fi
     unused_node "$3" || exit 1
@@ -172,21 +191,13 @@ mount_volume() (
     case $path in "$ROOT"/*) name=${path#"$ROOT"/};; *) exit 1;; esac
     case $name in ''|.|..|*/*|*[!A-Za-z0-9._-]*) exit 1;; esac
     [ ! -L "$path" ] && ! occupied "$path" || { fail "Occupied/unsafe mountpoint: $path"; exit 1; }
-    if [ -f "$RUN/mounts/$name" ] && ! owned "$1" "$2" "$3" "$path"; then fail "Reserved mountpoint: $path"; exit 1; fi
     if ! ls -d -- "$path" >/dev/null 2>&1; then mkdir -m 000 -- "$path" || exit 1; fi
     [ -d "$path" ] && [ "$(stat -c %u "$path")" = 0 ] && [ -z "$(ls -A "$path")" ] || { fail "Unsafe/nonempty mountpoint: $path"; exit 1; }
     chmod 000 "$path" || exit 1
-    unit=$(systemd-escape --path --suffix=mount "$path") || exit 1
-    drop=/run/systemd/system/$unit.d
-    mkdir -p "$drop" || exit 1
-    printf '[Unit]\nBefore=nas-usb.service\n' > "$drop/50-nas-usb.conf" || exit 1
-    run systemctl daemon-reload || exit 1
-    record "$1" "$2" "$3" > "$RUN/mounts/$name.tmp" && mv -f "$RUN/mounts/$name.tmp" "$RUN/mounts/$name" || exit 1
     verify "$1" "$2" "$3" || exit 1
     o=$(options "$fs" "$4") || exit 1
     [ "$fs" != ntfs ] || fs=ntfs3
     if ! run mount -t "$fs" -o "$o" -- "/dev/$3" "$path"; then
-        if ! occupied "$path"; then rm -f "$RUN/mounts/$name"; fi
         fail "Mount failed: $3"; exit 1
     fi
     [ "$(mounts "$3")" = "$path" ] && [ "$(mode "$path")" = "$4" ] || { fail "Mount verification failed: $path"; exit 1; }
@@ -196,12 +207,12 @@ unmount_volume() (
     verify "$1" "$2" "$3" || exit 1
     path=$(mounts "$3") || exit 1
     [ -n "$path" ] || exit 0
-    owned "$1" "$2" "$3" "$path" || { fail "Foreign/multiple mounts: $3"; exit 1; }
+    managed_mount "$1" "$2" "$3" "$path" || { fail "Foreign/multiple mounts: $3"; exit 1; }
     # Reject nested/bind mounts; unmount performs filesystem flush.
     [ "$(awk -v p="$path" '$5==p || index($5,p "/")==1 {n++} END{print n+0}' "$MI")" = 1 ] || { fail "Nested or stacked mount: $path"; exit 1; }
     run umount -- "$path" || exit 1
-    [ -z "$(mounts "$3")" ] && ! occupied "$path" || { fail "Still mounted: $3"; exit 1; }
-    rm -f "$RUN/mounts/${path##*/}" || exit 1
+    remaining=$(mounts "$3") || { fail "Cannot verify unmount: $3"; exit 2; }
+    [ -z "$remaining" ] && ! occupied "$path" || { fail "Still mounted: $3"; exit 1; }
     log "Unmounted $path"
     # A mode change immediately reuses the same path.
     if [ "${4:-}" != keep-directory ]; then
@@ -240,7 +251,7 @@ deactivate_disk() (
     [ "$rc" = 0 ] && standby_disk "$1" "$2"
 )
 change_volume() (
-    path=$(mounts "$3") && owned "$1" "$2" "$3" "$path" || { fail "Not mounted by nas-usb: $3"; exit 1; }
+    path=$(mounts "$3") && managed_mount "$1" "$2" "$3" "$path" || { fail "Not a managed NAS mount: $3"; exit 1; }
     old=$(mode "$path") || exit 1
     [ "$old" != "$4" ] || exit 0
     unmount_volume "$1" "$2" "$3" keep-directory || exit 1
@@ -296,36 +307,45 @@ peer_port() (
     valid_port "$p" && [ "$p" != "$1" ] && [ "$(readlink -e "$p/peer")" = "$1" ] || exit 1
     printf '%s\n' "$p"
 )
-# Find any reserved port that currently owns a connected disk. Never match
-# a remembered /dev/sdX: kernel names and diskseq change on enumeration.
-hard_record_for_disk() (
-    p=$(disk_port_path "$1") || exit 1
-    for r in "$RUN/hard/"*; do
-        [ -d "$r" ] || continue
-        [ "$p" = "$(cat "$r/port")" ] || [ "$p" = "$(cat "$r/peer")" ] || continue
-        printf '%s\n' "$r"; exit 0
-    done
-    exit 1
-)
 # Convert an external hub port name into its USB device location.
 port_key() (
     name=${1##*/}
     case $name in *-port[0-9]*) printf '%s.%s\n' "${name%-port*}" "${name##*-port}";; *) exit 1;; esac
 )
-hard_lookup() (
-    case $1 in usb:*) key=${1#usb:};; *) exit 1;; esac
-    case $key in ''|*[!0-9.-]*) exit 1;; esac
-    result= count=0
-    for r in "$RUN/hard/"*; do
-        [ -d "$r" ] || continue
-        peer=$(cat "$r/peer") || exit 2
-        alias=$(port_key "$peer") || alias=
-        [ "$key" = "${r##*/}" ] || [ "$key" = "$alias" ] || continue
-        result=$r; count=$((count+1))
+# Enumerate live controllable external hub ports, including empty ports.
+external_ports() (
+    pci=$(readlink -e "$SYS/bus/pci/devices/$controller") || exit 1
+    [ -d "$SYS/bus/usb/devices" ] || exit 2
+    for u in "$SYS/bus/usb/devices/"*; do
+        [ -e "$u" ] || continue
+        h=$(readlink -e "$u") || continue
+        case $h in "$pci"/usb*/*) :;; *) continue;; esac
+        [ "$(cat "$h/bDeviceClass" 2>/dev/null)" = 09 ] || continue
+        name=${h##*/}
+        for p in "$h/$name:1.0/$name"-port*; do
+            valid_port "$p" && printf '%s\n' "$p"
+        done
     done
-    [ "$count" -gt 0 ] || exit 1
-    [ "$count" = 1 ] || { fail "Ambiguous reserved USB target: $1"; exit 2; }
+    exit 0
+)
+resolve_port() (
+    case $1 in usb:*) key=${1#usb:};; *) exit 1;; esac
+    case $key in ''|*[!0-9.-]*) exit 2;; esac
+    ports=$(external_ports) || exit 3
+    result= count=0
+    for p in $ports; do
+        [ "$(port_key "$p")" = "$key" ] || continue
+        result=$p; count=$((count+1))
+    done
+    [ "$count" = 1 ] || { [ "$count" = 0 ] && exit 1; fail "Ambiguous USB port: $1"; exit 4; }
     printf '%s\n' "$result"
+)
+# Ordinary storage without a controllable port remains mountable.
+# If a controllable pair exists, its actual partial/off state blocks automount.
+disk_port_blocked() (
+    p=$(disk_port_path "$1") || exit 1
+    [ -r "$p/disable" ] || exit 1
+    [ "$(hard_state "$p")" != enabled ]
 )
 # A connected USB location identifies a disk on the current controller,
 # not a persistent disk identity. Accept its reciprocal companion too.
@@ -387,16 +407,9 @@ hard_disable() (
     [ -z "$peer" ] || [ ! -e "$peer/device" ] || { fail 'Peer port occupied'; exit 1; }
     [ "$(cat "$p/disable")" = 0 ] && { [ -z "$peer" ] || [ "$(cat "$peer/disable")" = 0 ]; } || { fail 'Unexpected disabled port'; exit 1; }
     key=${u##*/}; case $key in ''|*[!0-9.-]*) exit 1;; esac
-    [ ! -e "$RUN/hard/$key" ] && ! hard_record_for_disk "$d" >/dev/null || { fail 'Port already reserved'; exit 1; }
-    tmp=$(mktemp -d "$RUN/.hard.XXXXXX") || exit 1
-    trap 'rm -rf "$tmp"' 0
-    printf '%s\n' "$p" > "$tmp/port" && printf '%s\n' "$peer" > "$tmp/peer" && printf '%s\n' "$d" > "$tmp/name" || exit 1
     deactivate_disk "$d" "$seq" || exit 1
     : > "$RUN/disabled/$d.$seq" || exit 1
     verify "$d" "$seq" "$d" && [ "$(port_for_disk "$d")" = "$p" ] || exit 1
-    # Save the recovery record before touching either port. Keep it even if
-    # the second write fails, so a failed transition remains recoverable.
-    mv "$tmp" "$RUN/hard/$key" || exit 1
     # Disable the empty companion first to avoid a SuperSpeed device
     # falling back to USB 2 while the occupied port is being disabled.
     if [ -n "$peer" ]; then
@@ -409,12 +422,27 @@ hard_disable() (
     port_set "$p" 1 || { fail "Partial hard sleep: usb:$key; use wake/enable to recover"; exit 1; }
     wait_gone "$p" "$peer" || exit 1
     [ "$(cat "$SYS/class/block/$d/diskseq" 2>/dev/null)" != "$seq" ] || { fail "Block device still present: $d"; exit 1; }
+    rm -f "$RUN/disabled/$d.$seq" || exit 2
     log "Hard sleep: usb:$key"
 )
+# Read the actual state, without attempting to infer historical intent.
 hard_state() (
-    p=$(cat "$1/port") && peer=$(cat "$1/peer") || exit 1
-    valid_port "$p" && { [ -z "$peer" ] || valid_port "$peer"; } || { echo unavailable; exit; }
-    if [ "$(cat "$p/disable")" = 1 ] && [ ! -e "$p/device" ] && { [ -z "$peer" ] || { [ "$(cat "$peer/disable")" = 1 ] && [ ! -e "$peer/device" ]; }; }; then echo hard-sleep; else echo recovery-required; fi
+    p=$1
+    valid_port "$p" && peer=$(peer_port "$p") || { echo unavailable; exit 0; }
+    a=$(cat "$p/disable") || { echo unavailable; exit 0; }
+    b=$a
+    if [ -n "$peer" ]; then b=$(cat "$peer/disable") || { echo unavailable; exit 0; }; fi
+    case $a:$b in
+        0:0) echo enabled;;
+        1:1)
+            if [ ! -e "$p/device" ] && { [ -z "$peer" ] || [ ! -e "$peer/device" ]; }; then
+                echo hard-sleep
+            else
+                echo recovery-required
+            fi;;
+        0:1|1:0) echo recovery-required;;
+        *) echo unavailable;;
+    esac
 )
 # Restore the current port pair, never the identity of the former disk.
 open_ports() (
@@ -432,9 +460,9 @@ open_ports() (
     fi
 )
 hard_reconnect() (
-    r=$1
-    p=$(cat "$r/port") && peer=$(cat "$r/peer") || exit 1
-    open_ports "$p" "$peer" || { fail "Cannot restore reserved ports: $p"; exit 2; }
+    p=$1
+    valid_port "$p" && peer=$(peer_port "$p") || { fail "Cannot resolve USB pair: $p"; exit 1; }
+    open_ports "$p" "$peer" || { fail "Cannot restore USB ports: $p"; exit 2; }
     i=0
     while [ "$i" -lt "$wake_timeout" ]; do
         snapshot=$(disks "$controller") || exit 3
@@ -453,11 +481,10 @@ END
             verify "$1" "$2" "$1" || exit 5
             q=$(port_for_disk "$1") || exit 5
             [ "$q" = "$p" ] || [ "$q" = "$peer" ] || exit 5
-            current=$(resolve_usb "usb:${r##*/}") && [ "$current" = "$1 $2 $1" ] || {
+            current=$(resolve_usb "usb:$(port_key "$p")") && [ "$current" = "$1 $2 $1" ] || {
                 fail "USB disk changed or ambiguous after enumeration: $p"
                 exit 8
             }
-            rm -rf -- "$r" || exit 6
             printf '%s %s %s\n' "$1" "$2" "$1"
             exit 0
         fi
@@ -471,20 +498,18 @@ END
     }
     # An empty enabled port is available for future ordinary hotplug.
     if [ ! -e "$p/device" ] && { [ -z "$peer" ] || [ ! -e "$peer/device" ]; }; then
-        rm -rf -- "$r" || exit 6
         log "USB port enabled, no disk detected: $p"
         exit 0
     fi
-    fail "USB reconnect timed out or ambiguous: $p; reservation retained"
+    fail "USB reconnect timed out or ambiguous: $p; inspect current port state"
     exit 7
 )
 # Explicit port recovery without waiting for or mounting a disk.
 release_port() (
-    r=$(hard_lookup "$1") || { fail "No unambiguous USB reservation: $1"; exit 1; }
-    p=$(cat "$r/port") && peer=$(cat "$r/peer") || exit 1
-    open_ports "$p" "$peer" || exit 2
-    rm -rf -- "$r" || exit 3
-    log "Released $1; no mount performed"
+    p=$(resolve_port "$1") || { fail "Unknown or ambiguous USB port: $1"; exit 1; }
+    peer=$(peer_port "$p") || { fail "Invalid USB peer: $1"; exit 2; }
+    open_ports "$p" "$peer" || exit 3
+    log "Released $1; no direct mount performed"
 )
 # At startup (or explicit wake-all), restore the live external-hub topology.
 # Do not replay saved sysfs paths: PCI reset can change USB bus numbers.
@@ -517,14 +542,7 @@ restore_ports() (
                 changed=yes
             done
         done
-        if [ "$changed" = no ]; then
-            # The live topology is enabled; old reservations are no longer policy.
-            for r in "$RUN/hard/"*; do
-                [ -d "$r" ] || continue
-                rm -rf -- "$r" || exit 5
-            done
-            exit 0
-        fi
+        [ "$changed" != no ] || exit 0
         sleep 1
         run udevadm settle --timeout=20 || { fail 'USB recovery enumeration incomplete'; exit 6; }
         i=$((i+1))
@@ -532,23 +550,10 @@ restore_ports() (
     fail 'USB recovery did not converge'
     exit 7
 )
-# Only discard runtime records proven unused. Never remove a mount directory,
-# a live disabled flag, a reservation or a systemd drop-in.
+# Only discard stale soft-disable markers. No mount or port changes.
 release_stale() (
-    [ -r "$MI" ] && [ -d "$SYS/class/block" ] || { fail 'Cannot inspect mounts or block devices'; exit 1; }
+    [ -d "$SYS/class/block" ] || { fail 'Cannot inspect block devices'; exit 1; }
     rc=0
-    for r in "$RUN/mounts/"*; do
-        [ -f "$r" ] && [ ! -L "$r" ] || continue
-        name=${r##*/}
-        case $name in ''|.|..|*[!A-Za-z0-9._-]*) continue;; esac
-        # Fail closed if mountinfo cannot be read; also preserve nested mounts.
-        state=$(awk -v p="$ROOT/$name" '$5==p || index($5,p "/")==1 {found=1} END{if (NR>0) print (found ? "occupied" : "clear")}' "$MI") || { rc=1; continue; }
-        case $state in
-            clear) rm -f -- "$r" && log "Released mount record: $name" || rc=1;;
-            occupied) :;;
-            *) rc=1;;
-        esac
-    done
     for r in "$RUN/disabled/"*; do
         [ -f "$r" ] && [ ! -L "$r" ] || continue
         name=${r##*/}; d=${name%.*}; seq=${name##*.}
@@ -563,9 +568,18 @@ release_stale() (
     exit "$rc"
 )
 report_hard() (
-    for r in "$RUN/hard/"*; do
-        [ -d "$r" ] || continue
-        printf 'usb:%s (%s; last /dev/%s) %s\n' "${r##*/}" "$controller" "$(cat "$r/name")" "$(hard_state "$r")"
+    ports=$(external_ports) || exit 1
+    seen=
+    for p in $ports; do
+        case " $seen " in *" $p "*) continue;; esac
+        state=$(hard_state "$p")
+        [ "$state" != enabled ] || continue
+        key=$(port_key "$p") || continue
+        peer=$(peer_port "$p") || peer=
+        seen="$seen $p $peer"
+        alias=
+        if [ -n "$peer" ]; then alias=" peer=usb:$(port_key "$peer")"; fi
+        printf 'usb:%s%s (%s) %s\n' "$key" "$alias" "$controller" "$state"
     done
 )
 
@@ -576,7 +590,7 @@ scan() (
     while read -r d seq pci; do
         [ -n "$d" ] || continue
         [ ! -f "$RUN/disabled/$d.$seq" ] || continue
-        ! hard_record_for_disk "$d" >/dev/null || continue
+        ! disk_port_blocked "$d" || continue
         activate_disk "$d" "$seq" || rc=1
     done <<END
 $snapshot
@@ -604,14 +618,14 @@ hotplug_volume() (
     [ "$(cat "$SYS/class/block/$d/diskseq" 2>/dev/null)" = "$seq" ] || exit 0
     [ -e "$SYS/class/block/$n" ] || exit 0
     [ ! -f "$RUN/disabled/$d.$seq" ] || exit 0
-    ! hard_record_for_disk "$d" >/dev/null || exit 0
+    ! disk_port_blocked "$d" || exit 0
     verify "$d" "$seq" "$n" || exit 3
     old=$(mounts "$n") || {
         fail "Cannot inspect hotplug mounts: $n"
         exit 4
     }
     if [ -n "$old" ]; then
-        owned "$d" "$seq" "$n" "$old" || {
+        managed_mount "$d" "$seq" "$n" "$old" || {
             fail "Foreign/multiple hotplug mounts: $n"
             exit 5
         }
@@ -635,17 +649,14 @@ stop_all() (
     rc=0
     while read -r d seq pci; do
         [ -n "$d" ] || continue
-        if hard_record_for_disk "$d" >/dev/null; then
-            log "Reserved USB port still connected: $d; leaving it untouched"; rc=1; continue
+        if disk_port_blocked "$d"; then
+            log "Disabled or incomplete USB port still connected: $d; leaving it untouched"; rc=1; continue
         fi
         deactivate_disk "$d" "$seq" "${1:-standby}" || { log "Cleanup failed: $d"; rc=1; }
     done <<END
 $snapshot
 END
-    for r in "$RUN/mounts/"*; do
-        [ -f "$r" ] || continue
-        if occupied "$ROOT/${r##*/}"; then log "Residual mount: $ROOT/${r##*/}"; rc=1; fi
-    done
+    nas_mounts_clear || rc=1
     exit "$rc"
 )
 # Lifecycle procedure names are data, not shell expressions.
@@ -665,8 +676,8 @@ procedure_disks() (
     rc=0
     while read -r d seq pci; do
         [ -n "$d" ] || continue
-        if hard_record_for_disk "$d" >/dev/null; then
-            log "Reserved USB port still connected: $d; leaving it untouched"
+        if disk_port_blocked "$d"; then
+            log "Disabled or incomplete USB port still connected: $d; leaving it untouched"
             rc=1; continue
         fi
         case $1 in
@@ -688,21 +699,18 @@ procedure_wake_all() (
 controller_quiescent() (
     pci=$(readlink -e "$SYS/bus/pci/devices/$controller") || exit 1
     [ -r "$MI" ] && [ -r "$SWAPS" ] && awk 'END{if(NR==0) exit 1}' "$MI" && awk 'END{if(NR==0) exit 1}' "$SWAPS" || { fail 'Cannot inspect mounts or swap'; exit 2; }
-    # Already disconnected hard-sleep disks need no wake before isolation.
-    # Bringing a controller up must not depend on old USB bus numbering.
+    # Already disconnected disks need no wake; partial port transitions
+    # must be recovered before controller isolation.
     if [ "${1:-disable}" = disable ]; then
-        for r in "$RUN/hard/"*; do
-            [ -d "$r" ] || continue
-            [ "$(hard_state "$r")" = hard-sleep ] || {
-                fail "Incomplete hard sleep: ${r##*/}"
-                exit 3
-            }
+        ports=$(external_ports) || exit 3
+        for p in $ports; do
+            case $(hard_state "$p") in
+                enabled|hard-sleep) :;;
+                *) fail "Incomplete USB port state: $p"; exit 3;;
+            esac
         done
     fi
-    for r in "$RUN/mounts/"*; do
-        [ -f "$r" ] || continue
-        if occupied "$ROOT/${r##*/}"; then fail "Residual mount: $ROOT/${r##*/}"; exit 4; fi
-    done
+    nas_mounts_clear || exit 4
     for b in "$SYS/class/block/"*; do
         [ -e "$b" ] || continue
         p=$(readlink -e "$b") || exit 5
@@ -809,14 +817,14 @@ report() (
     while read -r d seq pci; do
         [ -n "$d" ] || continue
         state=enabled; [ ! -f "$RUN/disabled/$d.$seq" ] || state=disabled
-        ! hard_record_for_disk "$d" >/dev/null || state=reserved
+        ! disk_port_blocked "$d" || state=recovery-required
         if [ "$1" = status ] && ! systemctl is-active --quiet nas-usb.service; then state=service-inactive; fi
         printf '%s (%s, diskseq=%s) %s\n' "/dev/$d" "$pci" "$seq" "$state"
         if u=$(usb_device "$d"); then printf '  usb:%s\n' "${u##*/}"; fi
         ns=$(nodes "$d") || continue
         for n in $ns; do
             path=$(mounts "$n") || continue
-            if [ -n "$path" ] && owned "$d" "$seq" "$n" "$path"; then
+            if [ -n "$path" ] && managed_mount "$d" "$seq" "$n" "$path"; then
                 printf '  /dev/%s %s %s\n' "$n" "$(mode "$path")" "$path"
             elif [ -n "$path" ]; then printf '  /dev/%s foreign/multiple mount\n' "$n"
             else printf '  /dev/%s unmounted\n' "$n"; fi
@@ -868,8 +876,8 @@ main() {
     [ "$(id -u)" = 0 ] || { fail 'Run with sudo'; return 1; }
     case $action in start|stop) systemctl "$action" nas-usb.service; return;; controllers) disks ''; return;; esac
     config || return 1
-    [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ "$(stat -c '%u:%a' "$ROOT")" = 0:755 ] || { fail 'Expected root-owned mode 0755 /srv/nas'; return 1; }
-    mkdir -p "$RUN/mounts" "$RUN/disabled" "$RUN/hard" || return 1
+    [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ "$(stat -c '%u:%a' "$ROOT")" = 0:755 ] || { fail 'Expected root-managed_mount mode 0755 /srv/nas'; return 1; }
+    mkdir -p "$RUN/disabled" || return 1
     exec 9>"$RUN/lock" || return 1
     case $action in
         _stop) flock -w 60 9;;
@@ -900,14 +908,20 @@ main() {
     case $target in
         usb:*)
             case $action in mount|unmount) fail 'USB targets identify disks, not partitions'; return 1;; esac
-            if r=$(hard_lookup "$target"); then
-                case $action in
-                    power) printf '%s: %s; ATA state unknown\n' "$target" "$(hard_state "$r")"; return;;
-                    enable|wake)
-                        selected=$(hard_reconnect "$r") || return 1
-                        [ -n "$selected" ] || return 0
-                        action=enable;;
-                    *) fail 'Use enable or wake for reserved USB ports'; return 1;;
+            if p=$(resolve_port "$target"); then
+                state=$(hard_state "$p")
+                case $state in
+                    hard-sleep|recovery-required)
+                        case $action in
+                            power) printf '%s: %s; ATA state unknown\n' "$target" "$state"; return;;
+                            enable|wake)
+                                selected=$(hard_reconnect "$p") || return 1
+                                [ -n "$selected" ] || return 0
+                                action=enable;;
+                            *) fail 'Use enable or wake for disabled USB ports'; return 1;;
+                        esac;;
+                    enabled) selected=$(resolve_usb "$target") || return 1;;
+                    *) fail "USB port state unavailable: $target"; return 1;;
                 esac
             else
                 [ "$?" = 1 ] || return 1
@@ -918,7 +932,11 @@ main() {
     set -- $selected; d=$1; seq=$2; n=$3
     verify "$d" "$seq" "$n" || return 1
     flag=$RUN/disabled/$d.$seq
-    if r=$(hard_record_for_disk "$d"); then fail "Reserved USB port: use usb:${r##*/} to recover"; return 1; fi
+    if disk_port_blocked "$d"; then
+        p=$(disk_port_path "$d")
+        fail "USB port disabled or incomplete: use usb:$(port_key "$p") to recover"
+        return 1
+    fi
     case $action in
         enable) rm -f "$flag" && activate_disk "$d" "$seq";;
         disable) if [ "$requested_mode" = --hard ]; then hard_disable "$d" "$seq"; else deactivate_disk "$d" "$seq" && : > "$flag"; fi;;
@@ -926,7 +944,7 @@ main() {
         unmount) unmount_volume "$d" "$seq" "$n";;
         remount) if [ "$n" = "$d" ]; then vs=$(volumes "$d" "$seq") || return 1; else vs=$n; fi
             [ -n "$vs" ] || return 1
-            for v in $vs; do p=$(mounts "$v") && owned "$d" "$seq" "$v" "$p" || { fail "Not mounted by nas-usb: $v"; return 1; }; done
+            for v in $vs; do p=$(mounts "$v") && managed_mount "$d" "$seq" "$v" "$p" || { fail "Not a managed NAS mount: $v"; return 1; }; done
             rc=0; for v in $vs; do change_volume "$d" "$seq" "$v" "$requested_mode" || rc=1; done; return "$rc";;
         standby) standby_disk "$d" "$seq";;
         wake) run hdparm --read-sector 0 "/dev/$d" >/dev/null;;
