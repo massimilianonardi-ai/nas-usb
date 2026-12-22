@@ -9,8 +9,10 @@ sed '$d' nas-usb > "$T/functions.sh"
 . "$T/functions.sh"
 SYS=$T/sys RUN=$T/run ROOT=$T/nas MI=$T/mountinfo SWAPS=$T/swaps
 controller=0000:00:05.0 gid=123 standby_minutes=30
-mkdir -p "$SYS/class/block" "$RUN/mounts" "$RUN/disabled" "$ROOT"
-: > "$MI"
+mkdir -p "$SYS/class/block" "$RUN/disabled" "$ROOT"
+# A real Linux mountinfo always has at least its root mount.
+clear_mounts() { printf '1 0 0:1 / / rw - rootfs rootfs rw\n' > "$MI"; }
+clear_mounts
 printf 'Filename Type Size Used Priority\n' > "$SWAPS"
 pass=0 fail_count=0
 check() {
@@ -100,13 +102,12 @@ check 'volumes retains identity for whole-disk filesystem' volume_fixture whole
 printf '1\n' > "$SYS/class/block/sda1/partition"
 # Device identity mocked from this point (real /dev is never accessed).
 identity() { printf '%s %s\n' "$SYS/class/block/$3" "$(cat "$SYS/class/block/$3/dev")"; }
-verify() { return 0; }
-record sda 41 sda1 > "$RUN/mounts/film"
+verify() { [ "$(cat "$SYS/class/block/$1/diskseq")" = "$2" ] && [ -e "$SYS/class/block/$3" ]; }
 printf '10 1 8:1 / %s/film ro - ext4 /dev/sda1 ro\n' "$ROOT" > "$MI"
-check 'mount ownership' owned sda 41 sda1 "$ROOT/film"
-wrong_generation() { ! owned sda 99 sda1 "$ROOT/film"; }
-check 'mount ownership generation check' wrong_generation
-foreign_mount() { ! owned sda 41 sda1 "$ROOT/foreign"; }
+check 'managed mount derived from live mountinfo' managed_mount sda 41 sda1 "$ROOT/film"
+wrong_generation() { ! managed_mount sda 99 sda1 "$ROOT/film"; }
+check 'managed mount generation check' wrong_generation
+foreign_mount() { ! managed_mount sda 41 sda1 "$ROOT/foreign"; }
 check 'foreign mount rejected' foreign_mount
 check 'mount mode' test "$(mode "$ROOT/film")" = ro
 busy_node() { ! unused_node sda1; }
@@ -114,7 +115,7 @@ check 'mounted volume not unused' busy_node
 # Command mock logs any attempted mutation; umount can be made to fail.
 run() {
     printf '%s\n' "$*" >> "$T/commands"
-    case $1 in umount) [ "${FAIL_UNMOUNT:-no}" = no ] || return 1; : > "$MI";; esac
+    case $1 in umount) [ "${FAIL_UNMOUNT:-no}" = no ] || return 1; clear_mounts;; esac
     return 0
 }
 failed_unmount() {
@@ -148,7 +149,7 @@ hard_fixture() {
     pci=$SYS/devices/pci0000:00/$controller
     h2=$pci/usb1/1-1; h3=$pci/usb2/2-1
     p2=$h2/1-1:1.0/1-1-port2; p3=$h3/2-1:1.0/2-1-port2
-    mkdir -p "$SYS/class/block" "$SYS/bus/pci/devices" "$RUN/mounts" "$RUN/disabled" "$RUN/hard" "$ROOT" "$p2" "$p3"
+    mkdir -p "$SYS/class/block" "$SYS/bus/pci/devices" "$RUN/disabled" "$ROOT" "$p2" "$p3"
     chmod 755 "$ROOT"
     ln -s "$pci" "$SYS/bus/pci/devices/$controller"
     mkdir -p "$SYS/bus/usb/devices"
@@ -159,11 +160,9 @@ hard_fixture() {
     printf '480\n' > "$h2/speed"; printf '5000\n' > "$h3/speed"
     printf '0\n' > "$p2/disable"; printf '0\n' > "$p3/disable"
     ln -s "$p3" "$p2/peer"; ln -s "$p2" "$p3/peer"
-    : > "$MI"; printf 'Filename Type Size Used Priority\n' > "$SWAPS"
+    clear_mounts; printf 'Filename Type Size Used Priority\n' > "$SWAPS"
     : > "$T/hcase/commands"
     attach_disk sda 41 "$h2" 1-1.2 "$p2" serial-1
-    old_record=$RUN/hard/1-1.2
-    record sda 41 sda1 > "$RUN/mounts/film"
     printf '10 1 8:1 / %s/film ro - ext4 /dev/sda1 ro\n' "$ROOT" > "$MI"
 }
 attach_disk() (
@@ -192,7 +191,7 @@ udevadm() {
 run() {
     printf '%s\n' "$*" >> "$T/hcase/commands"
     case $1 in
-        umount) [ "${FAIL_UNMOUNT:-no}" = no ] || return 1; : > "$MI";;
+        umount) [ "${FAIL_UNMOUNT:-no}" = no ] || return 1; clear_mounts;;
         hdparm) if [ "$2" = --read-sector ]; then [ "${FAIL_WAKE:-no}" = no ] || return 1; fi;;
         sh)
             # port_set invokes sh -c script sh port value. Never access a real port.
@@ -223,49 +222,55 @@ composite() { hard_fixture; mkdir -p "$h2/1-1.2/1-1.2:1.1"; echo 03 > "$h2/1-1.2
 check 'composite device rejected' composite
 multi_lun() { hard_fixture; b=$(readlink -e "$SYS/class/block/sda"); mkdir -p "${b%/*}/sdc"; ln -s "${b%/*}/sdc" "$SYS/class/block/sdc"; ! hard_disable sda 41 && [ ! -s "$T/hcase/commands" ]; }
 check 'shared USB bridge rejected' multi_lun
-hard_busy() { hard_fixture; FAIL_UNMOUNT=yes; ! hard_disable sda 41 && ! grep -q '^hdparm\|^sh ' "$T/hcase/commands" && [ ! -e "$old_record" ]; }
+hard_busy() {
+    hard_fixture; FAIL_UNMOUNT=yes
+    ! hard_disable sda 41 && ! grep -q '^hdparm\|^sh ' "$T/hcase/commands" && [ "$(hard_state "$p2")" = enabled ]
+}
 check 'hard sleep refused after unmount failure' hard_busy
 enter_hard() {
     hard_fixture
-    hard_disable sda 41 && [ "$(hard_state "$old_record")" = hard-sleep ] && [ ! -e "$SYS/class/block/sda" ] &&
+    hard_disable sda 41 && [ "$(hard_state "$p2")" = hard-sleep ] && [ ! -e "$SYS/class/block/sda" ] &&
     [ "$(sed -n '1p' "$T/hcase/commands")" = "umount -- $ROOT/film" ] &&
     [ "$(sed -n '2p' "$T/hcase/commands")" = 'hdparm -y /dev/sda' ] &&
     [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 11 ] &&
-    [ "$(hard_lookup usb:1-1.2)" = "$old_record" ]
+    [ "$(resolve_port usb:1-1.2)" = "$p2" ] &&
+    [ ! -e "$RUN/hard" ] && [ ! -e "$RUN/disabled/sda.41" ]
 }
-check 'hard sleep unmount then standby then disable both ports' enter_hard
+check 'hard sleep unmount then standby then disable both ports without registry' enter_hard
 recover_changed_name() {
     enter_hard || return 1
     RECONNECT=yes
-    [ "$(hard_reconnect "$old_record")" = 'sdz 42 sdz' ] && [ ! -f "$RUN/disabled/sdz.42" ] && [ ! -d "$old_record" ] && [ ! -s "$MI" ]
+    [ "$(hard_reconnect "$p2")" = 'sdz 42 sdz' ] && [ ! -f "$RUN/disabled/sdz.42" ] &&
+    [ "$(hard_state "$p2")" = enabled ] && nas_mounts_clear
 }
 check 'reconnect polls and verifies changed name and diskseq' recover_changed_name
-recover_peer() { enter_hard || return 1; RECONNECT=superspeed; [ "$(hard_reconnect "$old_record")" = 'sdz 42 sdz' ] && [ ! -f "$RUN/disabled/sdz.42" ]; }
+recover_peer() { enter_hard || return 1; RECONNECT=superspeed; [ "$(hard_reconnect "$p2")" = 'sdz 42 sdz' ] && [ ! -f "$RUN/disabled/sdz.42" ]; }
 check 'reconnect on companion port' recover_peer
-recover_timeout() { enter_hard || return 1; [ -z "$(hard_reconnect "$old_record")" ] && [ ! -d "$old_record" ] && [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 00 ]; }
+recover_timeout() { enter_hard || return 1; [ -z "$(hard_reconnect "$p2")" ] && [ "$(hard_state "$p2")" = enabled ] && [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 00 ]; }
 check 'empty port becomes available for later insertion' recover_timeout
 recover_mismatch() {
     enter_hard || return 1; RECONNECT=mismatch
-    [ "$(hard_reconnect "$old_record")" = 'sdz 42 sdz' ] && [ ! -d "$old_record" ] && [ ! -s "$MI" ]
+    [ "$(hard_reconnect "$p2")" = 'sdz 42 sdz' ] && [ "$(hard_state "$p2")" = enabled ] && nas_mounts_clear
 }
 check 'replacement disk accepted as new enumeration' recover_mismatch
 partial_disable() {
     hard_fixture; FAIL_PORT=$p2:1
-    ! hard_disable sda 41 && [ -d "$old_record" ] && [ "$(hard_state "$old_record")" = recovery-required ] && [ "$(hard_record_for_disk sda)" = "$old_record" ]
+    ! hard_disable sda 41 && [ "$(hard_state "$p2")" = recovery-required ] &&
+    [ -f "$RUN/disabled/sda.41" ] && disk_port_blocked sda
 }
-check 'partial disable retains recovery record' partial_disable
-recover_partial() { partial_disable || return 1; FAIL_PORT=; [ "$(hard_reconnect "$old_record")" = 'sda 41 sda' ] && [ ! -e "$old_record" ]; }
+check 'partial disable remains visible in sysfs and preserves soft-disable' partial_disable
+recover_partial() { partial_disable || return 1; FAIL_PORT=; [ "$(hard_reconnect "$p2")" = 'sda 41 sda' ] && [ "$(hard_state "$p2")" = enabled ]; }
 check 'partial disable recoverable by explicit enable or wake' recover_partial
 scan_reservation() {
     partial_disable || return 1
     activate_disk() { echo "activated $1" >> "$T/hcase/commands"; }
     scan && ! grep -q '^activated' "$T/hcase/commands"
 }
-check 'rescan never mounts a disk on reserved port' scan_reservation
+check 'rescan never mounts a disk on a partially disabled port' scan_reservation
 stop_hard() {
     enter_hard || return 1
     : > "$T/hcase/commands"
-    stop_all && [ ! -s "$T/hcase/commands" ] && [ -d "$old_record" ]
+    stop_all && [ ! -s "$T/hcase/commands" ] && [ "$(hard_state "$p2")" = hard-sleep ]
 }
 check 'shutdown leaves disconnected disk alone' stop_hard
 stop_reserved() {
@@ -295,26 +300,27 @@ usb3_sleep() {
     hard_fixture
     rm -f "$p2/device" "$SYS/class/block/sda" "$SYS/class/block/sda1"
     attach_disk sda 41 "$h3" 2-1.2 "$p3" serial-1
-    : > "$MI"; rm -f "$RUN/mounts/film"
-    hard_disable sda 41 && [ "$(hard_state "$RUN/hard/2-1.2")" = hard-sleep ] && [ ! -e "$SYS/class/block/sda" ]
+    clear_mounts
+    hard_disable sda 41 && [ "$(hard_state "$p3")" = hard-sleep ] && [ ! -e "$SYS/class/block/sda" ]
 }
 check 'USB3 hard sleep disables USB2 companion first' usb3_sleep
 nested_port() {
     hard_fixture
     nh=$h2/1-1.4; np=$nh/1-1.4:1.0/1-1.4-port3
     mkdir -p "$np"; echo 09 > "$nh/bDeviceClass"; echo 0 > "$np/disable"
+    ln -s "$nh" "$SYS/bus/usb/devices/1-1.4"
     attach_disk sdc 51 "$nh" 1-1.4.3 "$np" serial-2
     [ "$(port_for_disk sdc)" = "$np" ] && [ "$(scope sdc)" = "$controller" ]
 }
 check 'discover disks behind cascaded hub' nested_port
 multi_disk_isolation() {
     nested_port || return 1
-    hard_disable sda 41 && [ -e "$SYS/class/block/sdc" ] && [ "$(cat "$np/disable")" = 0 ] && [ "$(hard_state "$old_record")" = hard-sleep ] && ! hard_record_for_disk sdc >/dev/null
+    hard_disable sda 41 && [ -e "$SYS/class/block/sdc" ] && [ "$(cat "$np/disable")" = 0 ] && [ "$(hard_state "$p2")" = hard-sleep ] && ! disk_port_blocked sdc
 }
 check 'hard sleep affects only selected disk on multi-disk hub' multi_disk_isolation
 single_port() {
     hard_fixture; rm -f "$p2/peer" "$p3/peer"
-    hard_disable sda 41 && [ "$(hard_state "$old_record")" = hard-sleep ] && [ "$(cat "$p3/disable")" = 0 ]
+    hard_disable sda 41 && [ "$(hard_state "$p2")" = hard-sleep ] && [ "$(cat "$p3/disable")" = 0 ]
 }
 check 'USB2-only hub without companion' single_port
 status_stopped() {
@@ -329,7 +335,7 @@ wake_cli() {
     id() { echo 0; }; config() { :; }; stat() { echo 0:755; }; systemctl() { return 0; }
     activate_disk() { printf '%s %s\n' "$1" "$2" > "$T/hcase/activated"; }
     main wake usb:1-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] &&
-    [ ! -f "$RUN/disabled/sdz.42" ] && [ ! -d "$old_record" ]
+    [ ! -f "$RUN/disabled/sdz.42" ] && [ "$(hard_state "$p2")" = enabled ]
 }
 check 'hard wake activates replacement disk without separate enable' wake_cli
 enable_cli() {
@@ -364,7 +370,7 @@ usb_peer_after_wake() {
 check 'original USB target still works after peer reconnection' usb_peer_after_wake
 hard_peer_target() {
     enter_hard || return 1; cli_fixture; RECONNECT=yes
-    [ "$(hard_lookup usb:2-1.2)" = "$old_record" ] && main wake usb:2-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ]
+    [ "$(resolve_port usb:2-1.2)" = "$p3" ] && main wake usb:2-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ]
 }
 check 'hard-sleep target accepts peer alias' hard_peer_target
 wake_error() {
@@ -388,42 +394,44 @@ reserved_usb() {
     ! main enable /dev/sda && [ ! -e "$T/hcase/activated" ] &&
     main enable usb:2-1.2 && [ "$(cat "$T/hcase/activated")" = 'sda 41' ]
 }
-check 'connected reservation requires explicit USB recovery' reserved_usb
+check 'connected partial port requires explicit USB recovery' reserved_usb
 # Explicit port release, without direct disk activation.
 release_empty() {
     enter_hard || return 1; cli_fixture; : > "$T/hcase/commands"
-    main release usb:1-1.2 && [ ! -e "$old_record" ] &&
+    main release usb:1-1.2 && [ "$(hard_state "$p2")" = enabled ] &&
     [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 00 ] &&
     [ "$(wc -l < "$T/hcase/commands")" -eq 2 ] && ! grep -Eq '^hdparm|^mount|^umount' "$T/hcase/commands" && [ ! -e "$T/hcase/activated" ]
 }
-check 'release empty reserved port enables both sides without mounting or ATA I/O' release_empty
+check 'release empty disabled port enables both sides without mounting or ATA I/O' release_empty
 release_replacement() {
     enter_hard || return 1; cli_fixture; RECONNECT=mismatch
     open_ports "$p2" "$p3" && sleep 1 || return 1
     : > "$T/hcase/commands"
-    main release usb:2-1.2 && [ ! -e "$old_record" ] && [ ! -s "$T/hcase/commands" ] && [ ! -e "$T/hcase/activated" ] &&
+    main release usb:2-1.2 && [ ! -s "$T/hcase/commands" ] && [ ! -e "$T/hcase/activated" ] &&
     [ "$(resolve_usb usb:1-1.2)" = 'sdz 42 sdz' ] && main rescan && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ]
 }
 check 'release replacement via peer allows subsequent explicit rescan' release_replacement
 release_failed_port() {
     enter_hard || return 1; cli_fixture; FAIL_PORT=$p2:0
-    ! main release usb:1-1.2 && [ -d "$old_record" ] && [ "$(cat "$p3/disable")" = 0 ] && [ "$(cat "$p2/disable")" = 1 ] &&
-    FAIL_PORT= && main release usb:1-1.2 && [ ! -e "$old_record" ]
+    ! main release usb:1-1.2 && [ "$(hard_state "$p2")" = recovery-required ] &&
+    [ "$(cat "$p3/disable")" = 0 ] && [ "$(cat "$p2/disable")" = 1 ] &&
+    FAIL_PORT= && main release usb:1-1.2 && [ "$(hard_state "$p2")" = enabled ]
 }
-check 'partial release failure retains reservation for retry' release_failed_port
+check 'partial release failure observable and retryable' release_failed_port
 release_bad_topology() {
     enter_hard || return 1; cli_fixture; rm -f "$p3/peer"; : > "$T/hcase/commands"
-    ! main release usb:1-1.2 && [ -d "$old_record" ] && [ ! -s "$T/hcase/commands" ]
+    ! main release usb:1-1.2 && [ "$(hard_state "$p2")" = unavailable ] && [ ! -s "$T/hcase/commands" ]
 }
-check 'release refuses changed peer topology before writes' release_bad_topology
+check 'release refuses broken peer before writes' release_bad_topology
 release_unknown() {
     hard_fixture; cli_fixture
-    ! main release usb:1-1.2 && ! main release /dev/sda && ! main release && [ ! -s "$T/hcase/commands" ]
+    main release usb:1-1.2 && ! main release usb:1-1.99 &&
+    ! main release /dev/sda && ! main release && [ ! -s "$T/hcase/commands" ]
 }
-check 'release rejects unreserved or invalid targets' release_unknown
+check 'release on enabled port is idempotent; invalid targets rejected' release_unknown
 release_inactive() {
     enter_hard || return 1; cli_fixture; systemctl() { return 1; }
-    main release usb:1-1.2 && [ ! -e "$old_record" ]
+    main release usb:1-1.2 && [ "$(hard_state "$p2")" = enabled ]
 }
 check 'release works while service is stopped' release_inactive
 release_isolation() {
@@ -434,24 +442,27 @@ check 'release leaves other disks and ports untouched' release_isolation
 stale_cleanup() {
     hard_fixture; cli_fixture
     mkdir -p "$ROOT/old" "$ROOT/nested"; chmod 000 "$ROOT/old"
-    : > "$RUN/mounts/old"; : > "$RUN/mounts/nested"; : > "$RUN/disabled/sda.41"; : > "$RUN/disabled/sda.40"; : > "$RUN/disabled/sdz.9"
-    mkdir -p "$old_record"
+    : > "$RUN/disabled/sda.41"; : > "$RUN/disabled/sda.40"; : > "$RUN/disabled/sdz.9"
     printf '11 1 8:2 / %s/nested/sub ro - ext4 /dev/other ro\n' "$ROOT" >> "$MI"
-    main release --stale && [ -f "$RUN/mounts/film" ] && [ -f "$RUN/mounts/nested" ] && [ ! -e "$RUN/mounts/old" ] &&
-    [ -d "$ROOT/old" ] && [ -f "$RUN/disabled/sda.41" ] && [ ! -e "$RUN/disabled/sda.40" ] && [ ! -e "$RUN/disabled/sdz.9" ] && [ -d "$old_record" ] && [ ! -s "$T/hcase/commands" ]
+    cp "$MI" "$T/hcase/mi.before"
+    main release --stale && cmp -s "$MI" "$T/hcase/mi.before" &&
+    [ -d "$ROOT/old" ] && [ -f "$RUN/disabled/sda.41" ] &&
+    [ ! -e "$RUN/disabled/sda.40" ] && [ ! -e "$RUN/disabled/sdz.9" ] && [ ! -s "$T/hcase/commands" ]
 }
-check 'stale cleanup preserves mounts, nested mounts, live flags, directories and reservations' stale_cleanup
+check 'stale cleanup removes only obsolete soft-disable markers' stale_cleanup
 stale_missing_mountinfo() {
     hard_fixture; cli_fixture; rm -f "$MI"
-    ! main release --stale && [ -f "$RUN/mounts/film" ]
+    : > "$RUN/disabled/sda.41"; : > "$RUN/disabled/sda.40"
+    main release --stale && [ -f "$RUN/disabled/sda.41" ] && [ ! -e "$RUN/disabled/sda.40" ]
 }
-check 'stale cleanup fails closed with missing mountinfo' stale_missing_mountinfo
-stale_reused_name() {
-    hard_fixture; cli_fixture; printf '1 0 0:1 / / rw - rootfs rootfs rw\n' > "$MI"
-    record sda 40 sda1 > "$RUN/mounts/film"; probe() { case $2 in LABEL) echo film;; UUID) echo uuid-1;; esac; }
-    [ "$(choose_path sda 41 sda1)" = "$ROOT/film--uuid-1" ] && main release --stale && [ "$(choose_path sda 41 sda1)" = "$ROOT/film" ]
+check 'stale soft-disable cleanup does not require mountinfo' stale_missing_mountinfo
+live_label_collision() {
+    hard_fixture; cli_fixture
+    probe() { case $2 in LABEL) echo film;; UUID) echo uuid-1;; esac; }
+    [ "$(choose_path sda 41 sda1)" = "$ROOT/film--uuid-1" ] && clear_mounts &&
+    [ "$(choose_path sda 41 sda1)" = "$ROOT/film" ]
 }
-check 'stale mount ownership cleanup restores original label path' stale_reused_name
+check 'label collision resolved solely from live mount state' live_label_collision
 # 0.4.0: lifecycle policy is opt-in. The original cases above are unchanged.
 policy_config() {
     hard_fixture
@@ -525,9 +536,9 @@ policy_standby_failure() {
 check 'sequence stops after a failed procedure' policy_standby_failure
 policy_disk_cycle() {
     policy_fixture
-    main procedure hard-sleep-all && [ "$(hard_state "$old_record")" = hard-sleep ] || return 1
+    main procedure hard-sleep-all && [ "$(hard_state "$p2")" = hard-sleep ] || return 1
     RECONNECT=yes
-    main procedure wake-all && [ ! -e "$old_record" ] && [ ! -f "$RUN/disabled/sdz.42" ] &&
+    main procedure wake-all && [ "$(hard_state "$p2")" = enabled ] && [ ! -f "$RUN/disabled/sdz.42" ] &&
     grep -q '^hdparm --read-sector 0 /dev/sdz$' "$T/hcase/commands" && [ ! -e "$T/hcase/activated" ]
 }
 check 'bulk wake restores ports and wakes newly enumerated disks' policy_disk_cycle
@@ -538,7 +549,6 @@ policy_direct_standby_busy() {
 check 'direct standby-all refuses mounted disk' policy_direct_standby_busy
 policy_root_fixture() {
     policy_fixture
-    rm -f "$RUN/mounts/film"
     printf '1 0 0:1 / / rw - rootfs rootfs rw\n' > "$MI"
     r2=$pci/usb1/1-0:1.0/usb1-port1; r3=$pci/usb2/2-0:1.0/usb2-port1
     drv=$SYS/bus/pci/drivers/xhci_hcd
@@ -608,10 +618,10 @@ policy_foreign_interface() {
 }
 check 'controller-wide disconnect refuses non-storage USB interface' policy_foreign_interface
 policy_reserved_controller() {
-    policy_root_fixture; mkdir -p "$old_record"
+    policy_root_fixture; echo 1 > "$p3/disable"
     ! main procedure usb-root-disable && ! main procedure pci-unbind && [ ! -s "$T/hcase/commands" ]
 }
-check 'controller-wide transition retains hard-sleep reservations' policy_reserved_controller
+check 'controller-wide transition refuses partial port state' policy_reserved_controller
 policy_pci_cycle() {
     policy_root_fixture
     main procedure pci-bind && [ ! -s "$T/hcase/commands" ] &&
@@ -651,7 +661,7 @@ hotplug_fixture() {
 }
 hotplug_new() {
     hotplug_fixture
-    : > "$MI"; rm -f "$RUN/mounts/film"
+    clear_mounts
     main _hotplug sda1-41 &&
         [ "$(cat "$T/hcase/commands")" = "$(printf 'probe sda1 TYPE\nmount-volume sda 41 sda1 ro\nhdparm -S 241 /dev/sda')" ] &&
         [ ! -e "$T/hcase/activated" ]
@@ -669,21 +679,19 @@ hotplug_stale() {
 check 'hotplug ignores stale generation and absent device' hotplug_stale
 hotplug_disabled() {
     hotplug_fixture
-    : > "$MI"; : > "$RUN/disabled/sda.41"
+    clear_mounts; : > "$RUN/disabled/sda.41"
     main _hotplug sda1-41 && [ ! -s "$T/hcase/commands" ]
 }
 check 'hotplug respects manual soft disable' hotplug_disabled
 hotplug_reserved() {
     hotplug_fixture
-    : > "$MI"; mkdir -p "$old_record"
-    printf '%s\n' "$p2" > "$old_record/port"
-    printf '%s\n' "$p3" > "$old_record/peer"
+    clear_mounts; echo 1 > "$p3/disable"
     main _hotplug sda1-41 && [ ! -s "$T/hcase/commands" ]
 }
-check 'hotplug respects reserved USB port' hotplug_reserved
+check 'hotplug respects partial USB port state' hotplug_reserved
 hotplug_inactive() {
     hotplug_fixture
-    : > "$MI"; HOTPLUG_STATE=inactive
+    clear_mounts; HOTPLUG_STATE=inactive
     main _hotplug sda1-41 && [ ! -s "$T/hcase/commands" ] &&
     HOTPLUG_STATE=deactivating main _hotplug sda1-41 && [ ! -s "$T/hcase/commands" ]
 }
@@ -701,19 +709,19 @@ hotplug_foreign() {
 check 'hotplug ignores another controller' hotplug_foreign
 hotplug_unsupported() {
     hotplug_fixture
-    : > "$MI"; HOTPLUG_FS=btrfs
+    clear_mounts; HOTPLUG_FS=btrfs
     main _hotplug sda1-41 && [ "$(cat "$T/hcase/commands")" = 'probe sda1 TYPE' ]
 }
 check 'unsupported filesystem is skipped' hotplug_unsupported
 hotplug_mount_failure() {
     hotplug_fixture
-    : > "$MI"; FAIL_HOTPLUG_MOUNT=yes
+    clear_mounts; FAIL_HOTPLUG_MOUNT=yes
     ! main _hotplug sda1-41 && ! grep -q '^hdparm' "$T/hcase/commands"
 }
 check 'failed mount does not set timer' hotplug_mount_failure
 hotplug_whole_disk() {
     hotplug_fixture
-    : > "$MI"; rm -f "$SYS/class/block/sda1" "$RUN/mounts/film"
+    clear_mounts; rm -f "$SYS/class/block/sda1"
     main _hotplug sda-41 &&
         [ "$(cat "$T/hcase/commands")" = "$(printf 'probe sda TYPE\nmount-volume sda 41 sda ro\nhdparm -S 241 /dev/sda')" ]
 }
@@ -723,35 +731,35 @@ hotplug_bad_instance() {
     ! main _hotplug sda1 && ! main _hotplug 'sda1-41;bad' && [ ! -s "$T/hcase/commands" ]
 }
 check 'malformed hotplug instance rejected' hotplug_bad_instance
-# Startup uses live topology, not a saved device fingerprint or USB bus number.
+# Startup uses live topology, without any remembered reservation.
 startup_restore()
 {
     enter_hard || return 1
     cli_fixture; on_start=none startup_wait=0 RECONNECT=mismatch
-    main _start && [ ! -d "$old_record" ] &&
-    [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] &&
+    main _start && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] &&
     [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 00 ]
 }
 check 'startup restores hard-sleep port and activates replacement' startup_restore
 startup_orphan()
 {
-    enter_hard || return 1
-    rm -rf -- "$old_record"
+    hard_fixture
+    clear_mounts
+    rm -f "$p2/device" "$SYS/class/block/sda" "$SYS/class/block/sda1"
+    echo 1 > "$p2/disable"; echo 1 > "$p3/disable"
     cli_fixture; on_start=none startup_wait=0 RECONNECT=yes
     main _start && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] &&
     [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 00 ]
 }
-check 'startup recovers disabled ports without saved reservation' startup_orphan
+check 'startup recovers ports disabled outside NAS-USB' startup_orphan
 startup_stale()
 {
     hard_fixture; cli_fixture; on_start=none startup_wait=0
-    mkdir -p "$old_record"
-    printf '%s\n' "$SYS/old-port" > "$old_record/port"
-    : > "$old_record/peer"
-    main _start && [ ! -e "$old_record" ] &&
-    [ "$(cat "$T/hcase/activated")" = 'sda 41' ]
+    mkdir -p "$RUN/hard/stale" "$RUN/mounts"
+    printf '%s\n' "$SYS/old-port" > "$RUN/hard/stale/port"
+    : > "$RUN/mounts/film"
+    main _start && [ "$(cat "$T/hcase/activated")" = 'sda 41' ]
 }
-check 'startup discards stale topology record using live topology' startup_stale
+check 'obsolete registry does not influence live startup' startup_stale
 startup_other_controller()
 {
     enter_hard || return 1
@@ -767,14 +775,13 @@ startup_failed_port()
 {
     enter_hard || return 1
     cli_fixture; on_start=none startup_wait=0 FAIL_PORT=$p2:0
-    ! main _start && [ -d "$old_record" ] && [ ! -e "$T/hcase/activated" ]
+    ! main _start && [ "$(hard_state "$p2")" = recovery-required ] && [ ! -e "$T/hcase/activated" ]
 }
 check 'failed port restoration prevents startup scan' startup_failed_port
 sleeping_controller()
 {
     enter_hard || return 1
-    printf '1 0 0:1 / / rw - rootfs rootfs rw\n' > "$MI"
-    controller_quiescent disable && [ -d "$old_record" ]
+    controller_quiescent disable && [ "$(hard_state "$p2")" = hard-sleep ]
 }
 check 'already sleeping disk does not prevent controller isolation' sleeping_controller
 hard_no_fingerprint()
@@ -783,9 +790,9 @@ hard_no_fingerprint()
     u=$(usb_device sda)
     rm -f "$u/serial"
     udevadm() { return 0; }
-    hard_disable sda 41 && [ -d "$old_record" ] && [ ! -e "$old_record/identity" ]
+    hard_disable sda 41 && [ "$(hard_state "$p2")" = hard-sleep ] && [ ! -e "$RUN/hard" ]
 }
-check 'hard sleep needs no cached fingerprint or serial' hard_no_fingerprint
+check 'hard sleep needs no cached fingerprint or registry' hard_no_fingerprint
 reconnect_bad_new_peer()
 {
     hard_fixture
@@ -793,23 +800,23 @@ reconnect_bad_new_peer()
     hard_disable sda 41 || return 1
     ln -s "$T/missing-peer" "$p2/peer"
     : > "$T/hcase/commands"
-    ! hard_reconnect "$old_record" && [ -d "$old_record" ] && [ ! -s "$T/hcase/commands" ]
+    ! hard_reconnect "$p2" && [ "$(cat "$p2/disable")" = 1 ] && [ ! -s "$T/hcase/commands" ]
 }
 check 'broken peer cannot be treated as an absent peer' reconnect_bad_new_peer
 reconnect_disappeared_hub()
 {
     enter_hard || return 1
     sleep() { rm -rf -- "$h2" "$h3"; }
-    ! hard_reconnect "$old_record" && [ -d "$old_record" ]
+    ! hard_reconnect "$p2"
 }
 check 'disappeared hub is not reported as empty enabled port' reconnect_disappeared_hub
 startup_no_root()
 {
     enter_hard || return 1
     rm -rf -- "$pci/usb1" "$pci/usb2"
-    ! restore_ports && [ -d "$old_record" ]
+    ! restore_ports
 }
-check 'startup without root hub retains recovery record' startup_no_root
+check 'startup without root hub fails' startup_no_root
 # Real directory operations; simulated mount I/O and disk identity.
 cleanup_fixture()
 {
@@ -838,13 +845,13 @@ cleanup_target()
     mkdir "$ROOT/unrelated"
     unmount_volume sda 41 sda1 &&
     [ ! -e "$ROOT/film" ] && [ -d "$ROOT/unrelated" ] &&
-    [ ! -e "$RUN/mounts/film" ]
+    nas_mounts_clear
 }
 check 'unmount removes used directory regardless of creator; preserves unrelated directory' cleanup_target
 cleanup_foreign()
 {
     cleanup_fixture
-    rm "$RUN/mounts/film"
+    printf '10 1 8:1 / /elsewhere ro - ext4 /dev/sda1 ro\n' > "$MI"
     ! unmount_volume sda 41 sda1 && [ -d "$ROOT/film" ] &&
     [ ! -s "$T/hcase/commands" ]
 }
@@ -854,17 +861,17 @@ cleanup_busy()
     cleanup_fixture
     FAIL_UNMOUNT=yes
     ! deactivate_disk sda 41 && [ -d "$ROOT/film" ] &&
-    [ -f "$RUN/mounts/film" ] &&
+    [ "$(mounts sda1)" = "$ROOT/film" ] &&
     ! grep -q '^hdparm' "$T/hcase/commands"
 }
-check 'busy unmount preserves directory and record; no standby' cleanup_busy
+check 'busy unmount preserves directory and actual mount; no standby' cleanup_busy
 cleanup_nonempty()
 {
     cleanup_fixture
     chmod 700 "$ROOT/film"
     touch "$ROOT/film/local-file"
     deactivate_disk sda 41 && [ -f "$ROOT/film/local-file" ] &&
-    [ ! -f "$RUN/mounts/film" ] && grep -q '^hdparm -y' "$T/hcase/commands"
+    nas_mounts_clear && grep -q '^hdparm -y' "$T/hcase/commands"
 }
 check 'nonempty directory preserved, safe standby still performed' cleanup_nonempty
 cleanup_link()
@@ -886,14 +893,14 @@ cleanup_mountinfo()
 {
     cleanup_fixture
     AFTER_UNMOUNT=empty
-    unmount_volume sda 41 sda1
-    [ -d "$ROOT/film" ] || return 1
+    ! deactivate_disk sda 41 && [ -d "$ROOT/film" ] &&
+    ! grep -q '^hdparm' "$T/hcase/commands" || return 1
     cleanup_fixture
     AFTER_UNMOUNT=missing
-    unmount_volume sda 41 sda1
-    [ -d "$ROOT/film" ]
+    ! deactivate_disk sda 41 && [ -d "$ROOT/film" ] &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
 }
-check 'missing or empty mountinfo prevents directory deletion' cleanup_mountinfo
+check 'missing or empty mountinfo prevents directory deletion and standby' cleanup_mountinfo
 cleanup_mode()
 {
     cleanup_fixture
@@ -901,7 +908,6 @@ cleanup_mode()
     {
         [ "$5" = "$ROOT/film" ] && [ -d "$5" ] || return 1
         [ "${FAIL_RW:-no}:$4" != yes:rw ] || return 1
-        record "$1" "$2" "$3" > "$RUN/mounts/film"
         printf '10 1 8:1 / %s %s - ext4 /dev/sda1 %s\n' "$5" "$4" "$4" >> "$MI"
     }
 }
@@ -929,5 +935,62 @@ cleanup_disable()
     grep -q '^hdparm -y' "$T/hcase/commands"
 }
 check 'disk deactivation removes mountpoint before standby' cleanup_disable
+
+# Test actual mount_volume control flow with simulated kernel I/O.
+mount_without_registry()
+{
+    hard_fixture
+    clear_mounts
+    probe() { case $2 in TYPE) echo ext4;; LABEL) echo film;; UUID) echo uuid-1;; *) return 1;; esac; }
+    stat() { echo 0; }
+    run() {
+        printf '%s\n' "$*" >> "$T/hcase/commands"
+        [ "$1" = mount ] || return 1
+        printf '10 1 8:1 / %s ro - ext4 /dev/sda1 ro\n' "$8" >> "$MI"
+    }
+    mount_volume sda 41 sda1 ro &&
+    managed_mount sda 41 sda1 "$ROOT/film" &&
+    [ -d "$ROOT/film" ] && [ ! -e "$RUN/mounts" ] &&
+    [ "$(wc -l < "$T/hcase/commands")" = 1 ] &&
+    grep -q '^mount ' "$T/hcase/commands"
+}
+check 'actual mount path needs no ownership registry or daemon reload' mount_without_registry
+managed_multiple()
+{
+    cleanup_fixture
+    printf '11 1 8:1 / /elsewhere ro - ext4 /dev/sda1 ro\n' >> "$MI"
+    ! unmount_volume sda 41 sda1 && [ -d "$ROOT/film" ] && [ ! -s "$T/hcase/commands" ]
+}
+check 'multiple mounts of same device refused without registry' managed_multiple
+managed_subtree()
+{
+    cleanup_fixture
+    printf '10 1 8:1 /subtree %s/film ro - ext4 /dev/sda1 ro\n' "$ROOT" > "$MI"
+    ! unmount_volume sda 41 sda1 && [ -d "$ROOT/film" ] && [ ! -s "$T/hcase/commands" ]
+}
+check 'bind of a filesystem subtree not adopted as managed mount' managed_subtree
+managed_stacked()
+{
+    cleanup_fixture
+    printf '11 10 8:2 / %s/film ro - ext4 /dev/other ro\n' "$ROOT" >> "$MI"
+    ! unmount_volume sda 41 sda1 && [ -d "$ROOT/film" ] && [ ! -s "$T/hcase/commands" ]
+}
+check 'stacked mount rejected' managed_stacked
+residual_disconnected()
+{
+    hard_fixture
+    rm -f "$SYS/class/block/sda" "$SYS/class/block/sda1" "$p2/device"
+    ! stop_all && ! controller_quiescent disable && [ ! -s "$T/hcase/commands" ]
+}
+check 'residual NAS mount with no live device blocks isolation' residual_disconnected
+live_port_report()
+{
+    enter_hard || return 1
+    cli_fixture
+    out=$(main status) || return 1
+    printf '%s\n' "$out" | grep -q '^usb:1-1.2 peer=usb:2-1.2 .* hard-sleep$' &&
+    [ ! -e "$RUN/hard" ] && [ ! -e "$RUN/mounts" ]
+}
+check 'hard-sleep report comes from live port topology only' live_port_report
 printf '%s passed, %s failed\n' "$pass" "$fail_count"
 [ "$fail_count" = 0 ]
