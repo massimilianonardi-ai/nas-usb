@@ -13,7 +13,7 @@ jobs:
         run: |
           git clone https://github.com/massimilianonardi-ai/nas-usb.git candidate
           git -C candidate fetch origin validation/live-state-0.5.4
-          git -C candidate checkout --detach e49eecec93eb2cf65f97453981e83ca30704fe2a
+          git -C candidate checkout --detach eab87574efeb1d2cba59234875c2d537849bb3cd
           git -C candidate rev-parse HEAD
       - name: Syntax and regression suite
         working-directory: candidate
