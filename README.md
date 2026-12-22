@@ -1,4 +1,4 @@
-# NAS-USB 0.5.3 — implementazione POSIX shell
+# NAS-USB 0.5.4 — implementazione POSIX shell
 
 Sostituisce integralmente la versione Python 0.1.0. Il programma, l'installer e i test sono script `#!/bin/sh` con sintassi POSIX; nessuna dipendenza da Python, Bash, jq, librerie aggiuntive o interpreti applicativi. Gli strumenti Linux usati (systemd, udev, sysfs, util-linux, GNU coreutils, hdparm) sono volutamente specifici della piattaforma. Non è un software portabile su altri kernel.
 
@@ -33,7 +33,7 @@ Indirizzo PCI esemplificativo: usare quello visto **nel guest**. `controllers` m
 
 ## Hotplug automatico (0.5.0)
 
-L'installer installa `90-nas-usb.rules` e `nas-usb-hotplug@.service` e ricarica udev e systemd, senza generare eventi sintetici. Il normale evento add USB con filesystem identificato avvia un oneshot con nome volume e diskseq. Sotto il lock esistente (attesa massima 600 secondi), NAS-USB verifica servizio attivo, controller/hub, identità, disabilitazioni e prenotazioni. Monta solo il nuovo volume in RO con le funzioni esistenti e imposta il timer ATA del disco. Un volume già montato non viene sondato o rimontato. After e PartOf coordinano il servizio temporaneo con NAS-USB, senza avviarlo implicitamente.
+L'installer installa `90-nas-usb.rules` e `nas-usb-hotplug@.service` e ricarica udev e systemd, senza generare eventi sintetici. Il normale evento add USB con filesystem identificato avvia un oneshot con nome volume e diskseq. Sotto il lock esistente (attesa massima 600 secondi), NAS-USB verifica servizio attivo, controller/hub, identità, disabilitazioni logiche e stato delle porte. Monta solo il nuovo volume in RO con le funzioni esistenti e imposta il timer ATA del disco. Un volume già montato non viene sondato o rimontato. After e PartOf coordinano il servizio temporaneo con NAS-USB, senza avviarlo implicitamente.
 
 Il riconoscimento del filesystem deve avvenire nell'evento add; per errori o eventi mancati resta disponibile rescan manuale. Un release della porta può generare un normale add e quindi automount. Disable resta il comando di espulsione sicura. Nessuna modifica ai permessi. L'hard sleep segue la semantica descritta sotto.
 
@@ -55,7 +55,7 @@ Per il riferimento dettagliato consolidato di CLI, procedure, configurazione, id
 | Comando | Comportamento |
 |---|---|
 | `controllers` | Scoperta dei controller con dischi dietro hub |
-| `list` | Dischi, partizioni, mount, proprietà filesystem in cache udev e inventario hard sleep |
+| `list` | Dischi, partizioni, mount, proprietà filesystem in cache udev e stato delle porte in hard sleep |
 | `status` | Stato del servizio, mount, disattivazione logica e hard sleep |
 | `start`, `stop` | Wrapper systemctl |
 | `rescan` | Rilevamento e mount RO dei nuovi filesystem, esclusi i dischi disabilitati |
@@ -66,18 +66,22 @@ Per il riferimento dettagliato consolidato di CLI, procedure, configurazione, id
 | `remount TARGET ro`, `remount TARGET rw` | Unmount e nuovo mount con tentativo di ripristino in caso di errore |
 | `standby DISK` | hdparm -y solo dopo verifica che nessun filesystem del disco sia montato o in uso come swap/holder |
 | `wake TARGET` | Se in hard sleep, riattiva e monta come enable; altrimenti lettura del settore 0, senza mount |
-| `release usb:PORT` | Rilascia una prenotazione hard sleep/recovery, riabilita le porte senza mount |
-| `release --stale` | Rimuove registrazioni runtime di mount non più presenti e disabled di vecchie istanze |
+| `release usb:PORT` | Riabilita porta e peer senza mount diretto; idempotente se già abilitati |
+| `release --stale` | Rimuove solo i flag disabled di vecchie istanze |
 | `procedure NAME` | Esegue una procedura senza parametri, anche a servizio fermo |
 | `power TARGET` | hdparm -C anche a servizio fermo; per hard sleep mostra lo stato USB e ATA sconosciuto |
 
-Target: nome kernel, `/dev/sdX`, `/dev/sdX1` oppure UUID/label univoca (nomi che sembrano nomi kernel sono riservati a questi ultimi). Per UUID/label si leggono le proprietà in cache udev; se non disponibili usare il nome kernel. Per i comandi su disco (anche `remount` del disco intero) usare anche `usb:9-1.3` (esempio), stampato da `disable --hard` e `list`, sia a disco connesso sia in hard sleep. Il peer reciproco è accettato quando identificabile senza ambiguità. Un target USB indica una posizione, non l’identità permanente del disco: la topologia e l'identità del dispositivo attualmente connesso sono verificate, non il disco precedente. Per `mount`/`unmount` usare invece un target di volume. Non utilizzare un vecchio nome `/dev/sdX` dopo la disconnessione. Le modalità RW e lo stato soft-disabled non persistono oltre il riavvio del servizio. Le prenotazioni delle porte hard sleep valgono durante l'esecuzione; allo start vengono recuperate le porte degli hub esterni del controller dedicato e rimosse le vecchie prenotazioni dopo esito positivo. Rescan può rimontare una partizione smontata manualmente. Remount di un disco opera su tutte le partizioni supportate già montate, non è atomico. Dalla 0.5.0 il mount automatico su evento add è attivo; rescan resta disponibile.
+Target: nome kernel, `/dev/sdX`, `/dev/sdX1` oppure UUID/label univoca (nomi che sembrano nomi kernel sono riservati a questi ultimi). Per UUID/label si leggono le proprietà in cache udev; se non disponibili usare il nome kernel. Per i comandi su disco (anche `remount` del disco intero) usare anche `usb:9-1.3` (esempio), stampato da `disable --hard` e `list`, sia a disco connesso sia in hard sleep. Il peer reciproco è accettato quando identificabile senza ambiguità. Un target USB indica una posizione, non l’identità permanente del disco: la topologia e l'identità del dispositivo attualmente connesso sono verificate, non il disco precedente. Per `mount`/`unmount` usare invece un target di volume. Non utilizzare un vecchio nome `/dev/sdX` dopo la disconnessione. Le modalità RW e lo stato soft-disabled non persistono oltre il riavvio del servizio. Lo stato hard sleep deriva dalle porte correnti; allo start vengono recuperate le porte disabilitate degli hub esterni del controller dedicato. Rescan può rimontare una partizione smontata manualmente. Remount di un disco opera su tutte le partizioni supportate già montate, non è atomico. Dalla 0.5.0 il mount automatico su evento add è attivo; rescan resta disponibile.
 
 ## Mount e arresto
 
 Mount root `/srv/nas`, root:root, 0755. Nome sanificato da label, altrimenti UUID o nome kernel; collisioni risolte con suffisso UUID/nome kernel, nell'ordine di rilevamento. Non rinomina mount esistenti: se due label sono uguali il nome assegnato può dipendere dall'ordine di scoperta. Directory non montate mode 000. Non usare file manager o client Samba con privilegi root. Supporto iniziale ext2/3/4, XFS, NTFS (ntfs3), exFAT, FAT. Nessuna formattazione, riparazione automatica, LVM, RAID, LUKS, Btrfs, APFS o HFS+. Anche eventuali partizioni tecniche FAT sono candidate: controllare l'inventario. RO predefinito; ext3/4 noload e XFS norecovery. RO non equivale a protezione hardware dalle scritture; un filesystem non pulito potrebbe non montarsi o risultare incoerente. Driver e bridge da verificare. Non forzare mount di volumi non puliti.
 
-Lo stato sotto `/run/nas-usb/` registra proprietà dei mount (sysfs, major/minor, diskseq) e disattivazioni, oltre a un inventario temporaneo dei dischi in hard sleep, non un inventario persistente. `flock` serializza i comandi. Per ogni mount viene installato un drop-in temporaneo systemd `Before=nas-usb.service`, affinché il servizio possa eseguire unmount e standby prima dell'arresto della relativa unità mount. **La correttezza dell'ordinamento effettivo va verificata in Ubuntu**, prima di abilitare l'avvio automatico. `ExecStopPost` esegue il cleanup anche dopo un avvio fallito. Samba è ordinato prima del cleanup nello shutdown normale, quando partecipa alla stessa transazione; l'arresto manuale e le dipendenze di Samba dovranno essere integrati separatamente. Il servizio non esegue umount lazy o forzati, né sync globale; umount effettua il flush del filesystem. Gli errori di un disco non impediscono di tentare gli altri, ma impediscono lo standby del disco con unmount fallito. Systemd continua lo shutdown anche quando ExecStopPost fallisce. Timeout per singolo comando 45s (+3s per terminazione), timeout unità 900s. I timeout non risolvono necessariamente I/O bloccato nel kernel. Lo stato stopped della VM non certifica l'integrità dei dischi.
+Lo stato sotto `/run/nas-usb/` contiene solo `disabled/` (flag di disabilitazione per nome kernel e diskseq) e `lock` (flock globale). Non conserva registri dei mount o delle porte. Un mount gestito è un filesystem supportato, su dispositivo attualmente nel perimetro del controller, montato una sola volta dalla sua radice direttamente sotto /srv/nas, indipendentemente da chi l'ha montato. Sono rifiutati mount multipli, sovrapposti, percorsi estranei e, in fase di unmount, mount annidati. I mount residui sotto /srv/nas bloccano l'isolamento del controller anche se il dispositivo è scomparso. I controlli si riferiscono alla mount namespace di NAS-USB; nessun altro servizio deve gestire questi dispositivi autonomamente in namespace separate.
+
+Nessun drop-in per i mount e nessun daemon-reload durante mount/unmount. L'ordinamento nativo systemd usa After=local-fs.target di nas-usb.service e Before=local-fs.target dei mount locali; durante lo shutdown le unità vengono arrestate nell'ordine inverso. L'installer, a servizio fermo e senza mount NAS, rimuove i vecchi registri runtime e i drop-in generati con contenuto originale, preserva i file modificati e ricarica systemd una volta. **Verificare il grafo di dipendenze effettivo e lo shutdown reale prima di considerare validata questa politica.** Un solo mount sulla VM è già stato verificato senza drop-in; non è una prova dello shutdown della 0.5.4. ExecStopPost esegue il cleanup anche dopo un avvio fallito. Samba e gli eventuali servizi container ordinati After=nas-usb.service si arrestano prima di NAS-USB durante lo shutdown comune; lo stop manuale di NAS-USB non arresta automaticamente i consumer.
+
+Il servizio non esegue umount lazy o forzati, né sync globale; umount effettua il flush del filesystem. Gli errori di un disco non impediscono di tentare gli altri, ma impediscono lo standby del disco con unmount fallito e l'isolamento se restano mount residui. Systemd continua lo shutdown anche quando ExecStopPost fallisce. Timeout per singolo comando 45s (+3s per terminazione), timeout unità 900s. I timeout non risolvono necessariamente I/O bloccato nel kernel. Lo stato stopped della VM non certifica l'integrità dei dischi.
 
 ## Primo collaudo (un disco con dati salvati altrove)
 
@@ -95,7 +99,7 @@ Verificare per ogni mount effettivo:
 systemctl show -p Before -p After "$(systemd-escape --path --suffix=mount /srv/nas/NOME_REALE)"
 ```
 
-`Before` deve comprendere `nas-usb.service`. Se non compare o si rilevano cicli, fermare il collaudo e non abilitare il servizio. Poi, sostituendo i nomi dei dispositivi con quelli reali:
+Il mount locale deve avere `Before=local-fs.target` e NAS-USB `After=local-fs.target`; verificare inoltre `local-fs.target` attivo e in conflitto con `shutdown.target`, e l'assenza di drop-in NAS-USB. Se l'ordinamento non è presente o si rilevano cicli, fermare il collaudo e non abilitare il servizio. Poi, sostituendo i nomi dei dispositivi con quelli reali:
 
 ```sh
 sudo nas-usb disable /dev/sdX
@@ -117,14 +121,9 @@ Eseguire uno shutdown ordinato da Proxmox, verificare VM stopped e poi spegnere 
 
 ## Verifiche di sviluppo
 
-`sh -n` sugli script, test con Dash (68 casi della 0.3.2 più 21 nuovi casi di lifecycle; BusyBox non è un ambiente supportato) con sysfs simulato e mock delle operazioni di I/O. La unità systemd è invariata rispetto alla 0.2.1. I test automatici non eseguono mount o hdparm reali, né avvio/arresto della VM. La 0.4.0 ha superato il collaudo funzionale sulla VM di riferimento il 20 dicembre 2026, inclusi i cicli start/stop e lo shutdown/startup completo con politica PCI. Vedi [evidenze e limiti delle osservazioni hardware](docs/hardware-shutdown.md#v040--reference-vm-validation-2026-12-20). I test possono essere ripetuti senza root con `sh test-nas-usb.sh`.
+`sh -n` sugli script, test con Dash (BusyBox non è un ambiente supportato) con sysfs simulato e mock delle operazioni di I/O. La unità systemd è invariata rispetto alla 0.2.1. I test automatici non eseguono mount o hdparm reali, né avvio/arresto della VM. La 0.4.0 ha superato il collaudo funzionale sulla VM di riferimento il 20 dicembre 2026, inclusi i cicli start/stop e lo shutdown/startup completo con politica PCI. Vedi [evidenze e limiti delle osservazioni hardware](docs/hardware-shutdown.md#v040--reference-vm-validation-2026-12-20). I test possono essere ripetuti senza root con `sh test-nas-usb.sh`.
 
-## Correzione 0.2.1
-
-`volumes()` conserva il nome del disco padre e il suo `diskseq` prima di sostituire i parametri posizionali con l'elenco delle partizioni. La versione 0.2.0 passava invece i nomi delle partizioni al controllo di identità, impedendo il mount. Aggiunti tre test di regressione: una partizione, due partizioni, filesystem direttamente sul disco. Nessun cambiamento alle politiche di mount, ai flag delle partizioni o alla configurazione.
-
-
-## Hard sleep (semantica 0.5.3)
+## Hard sleep
 
 Le modalità sono indipendenti dall'effettiva rotazione dei piatti:
 
@@ -133,13 +132,13 @@ Le modalità sono indipendenti dall'effettiva rotazione dei piatti:
 | Enabled | RO/RW | Attiva | Sì, se in standby ATA |
 | Disabled | No | Attiva | Possibile tramite block device |
 | Hard sleep | No | Disattivata | Non tramite I/O ordinario |
-| Recovery required | No (non rimontare automaticamente) | Parziale o riattivata | Stato incerto |
+| Recovery required | No (non rimontare automaticamente) | Parziale o dispositivo ancora presente con porta disabilitata | Stato incerto |
 
-Il timer hdparm rimane invariato. Hard sleep usa gli attributi sysfs `disable` della porta foglia e dell'eventuale `peer` reciproco, senza uhubctl. Il programma valida il controller, l'hub padre e la porta, rifiuta bridge con più dischi, dispositivi compositi, peer occupati o non coerenti, e registra la prenotazione prima di disattivare la porta. Non opera sulle porte di cascata degli hub. Disabilita prima il peer vuoto, poi la porta del disco per ridurre il rischio di fallback USB. Per la riattivazione tenta prima il lato SuperSpeed. Se il kernel non espone un peer viene gestita soltanto la porta rilevata: su hardware con topologia incompleta non si garantisce l'isolamento dell'altra connessione. La disconnessione logica non garantisce il distacco VBUS né l'effettivo stato dei piatti; una volta disconnesso il disco lo stato ATA è sconosciuto. Il firmware del bridge può reagire diversamente da quello del disco WD provato.
+Il timer hdparm rimane invariato. Hard sleep usa gli attributi sysfs `disable` della porta foglia e dell'eventuale `peer` reciproco, senza uhubctl. Il programma valida il controller, l'hub padre e la porta, rifiuta bridge con più dischi, dispositivi compositi, peer occupati o non coerenti, e registra il soft-disable prima di disattivare la porta. Non opera sulle porte di cascata degli hub. Disabilita prima il peer vuoto, poi la porta del disco per ridurre il rischio di fallback USB. Per la riattivazione tenta prima il lato SuperSpeed. Se il kernel non espone un peer viene gestita soltanto la porta rilevata: su hardware con topologia incompleta non si garantisce l'isolamento dell'altra connessione. La disconnessione logica non garantisce il distacco VBUS né l'effettivo stato dei piatti; una volta disconnesso il disco lo stato ATA è sconosciuto. Il firmware del bridge può reagire diversamente da quello del disco WD provato.
 
-La prenotazione contiene porta, peer e precedente nome kernel solo per il report. Non registra il fingerprint. Wake ed enable su una porta riservata riabilitano la coppia e attendono un disco gestibile, senza richiedere quello precedente: il disco trovato viene attivato normalmente in RO e riceve il timer. Se la porta resta vuota dopo l'attesa, rimane abilitata per il prossimo hotplug. In caso di errore di topologia, riabilitazione o enumerazione ambigua, la prenotazione resta per recovery. Rescan non tocca porte riservate. Release abilita le porte senza attendere o montare direttamente. Wake di un disco già connesso resta una lettura ATA, senza mount implicito.
+NAS-USB interroga direttamente sysfs per conoscere porta, peer, attributo disable e presenza del dispositivo. Nessun record hard sleep. `status` mostra la posizione disabilitata ed eventualmente il peer; non mostra l'ultimo nome kernel. Wake ed enable su una porta disabilitata o parziale riabilitano la coppia e attendono un disco gestibile, senza richiedere quello precedente: il disco trovato viene attivato normalmente in RO e riceve il timer. Se la porta resta vuota dopo l'attesa, rimane abilitata per il prossimo hotplug. In caso di errore viene riportato lo stato effettivo delle porte: se entrambe risultano riabilitate ma l'enumerazione fallisce, non esiste una prenotazione che impedisca un successivo normale hotplug. Rescan non riabilita le porte disabilitate; rescan e hotplug non attivano un disco su una coppia parziale. Wake di un disco già connesso su porta abilitata resta una lettura ATA, senza mount implicito.
 
-Allo startup, dopo le procedure configurate e startup_wait, NAS-USB riabilita le porte disabilitate degli hub esterni visibili sul controller dedicato secondo la topologia sysfs corrente, anche senza prenotazione. Non modifica altri controller né le porte root fuori dalla procedura configurata. Ripete la discovery per eventuali hub appena enumerati; dopo esito positivo rimuove le prenotazioni e avvia la scansione normale. Se il controller non presenta root hub, una topologia non è recuperabile o la riabilitazione fallisce, lo startup si interrompe prima dello scan e conserva le prenotazioni. Questa politica presuppone che il controller sia dedicato: le porte degli hub non conservano disabilitazioni manuali allo startup. Gli HDD già disconnessi non vengono risvegliati durante lo shutdown; una prenotazione in hard sleep completo non impedisce la disconnessione controller-wide. Le prenotazioni incomplete continuano a impedire la disconnessione. Nessuna garanzia elettrica VBUS o di enumerazione di hardware guasto.
+Allo startup, dopo le procedure configurate e startup_wait, NAS-USB riabilita le porte disabilitate degli hub esterni visibili sul controller dedicato secondo la topologia sysfs corrente. Non modifica altri controller né le porte root fuori dalla procedura configurata. Ripete la discovery per eventuali hub appena enumerati; dopo esito positivo avvia la scansione normale. Se il controller non presenta root hub o la riabilitazione fallisce, lo startup si interrompe prima dello scan. Questa politica presuppone che il controller sia dedicato. Gli HDD già disconnessi non vengono risvegliati durante lo shutdown; coppie completamente disabilitate e prive di dispositivo non impediscono la disconnessione controller-wide. Stati parziali o non verificabili impediscono l'isolamento. Nessuna garanzia elettrica VBUS o di enumerazione di hardware guasto.
 
 ### Collaudo incrementale
 
@@ -166,42 +165,17 @@ sudo nas-usb list
 
 Dopo `wake` il disco presente deve risultare montato RO, anche se sostituito. Ripetere con la porta vuota, poi inserire un disco e verificare automount. Verificare anche la porta USB3, hub in cascata, altri dischi invariati e shutdown/startup con un disco in hard sleep. Usare dischi di prova e controllare il reale stato energetico.
 
-La 0.3.0 non aggiunge dipendenze runtime né modifica il file di unità systemd. Il codice applicativo, l'installer e i test rimangono in POSIX shell. Le prove hardware del meccanismo sysfs sono state effettuate manualmente con il WD USB2 sulla VM; i nuovi comandi integrati non sono ancora collaudati su hardware reale.
+## Recovery e manutenzione
 
-## Correzioni 0.3.1
+`release usb:PORT` riabilita porta e peer, senza attendere l'enumerazione né montare o inviare comandi ATA direttamente. È idempotente se le porte sono già abilitate, anche a servizio fermo. A servizio attivo una nuova enumerazione può innescare automount. Un eventuale soft-disable ancora valido resta in vigore: usare enable per riattivare quell'istanza. In caso di errore, verificare lo stato corrente e riprovare con wake/enable/release sulla posizione USB.
 
-- `wake` usa `hdparm --read-sector 0` (sola lettura, output del settore scartato), al posto di `dd iflag=direct`, che falliva con uutils coreutils 0.10.0 sulla VM. Il comando hdparm è stato verificato manualmente sul WD USB2: standby → active/idle, exit status 0. Un bridge che non supporta la lettura restituisce errore; nessun mount implicito e nessun fallback alla cache.
-- Gli identificativi `usb:` funzionano anche a disco connesso, compreso il peer reciproco e non ambiguo.
-- Nessuna modifica a configurazione, installer, unità systemd o dipendenze. I comandi integrati della 0.3.1 sono stati successivamente collaudati sulla VM con i dischi USB2 e USB3.
+`release --stale` elimina soltanto i flag soft-disable di istanze scomparse o con diskseq diverso. Non rimuove mount, directory, flag correnti o configurazione e non modifica lo stato delle porte. Nessun registro separato da ripulire. Per collaudare: disable --hard, release della porta effettiva, attendere l'enumerazione e verificare list/rescan. Usare dischi di prova.
 
-## Novità 0.3.2: recovery manuale
+## Procedure di lifecycle
 
-La 0.3.1 è la baseline funzionale collaudata su USB 2.0 e 3.0, hub in cascata, tre dischi, FAT/NTFS/exFAT, RO/RW, filesystem occupati, label duplicate e shutdown/riavvio Proxmox. Il comportamento energetico delle porte dell'hub dopo lo shutdown non è necessariamente identico: nessuna modifica a standby, wake, startup, shutdown, politica delle label, installer, unità o dipendenze.
+Vedi anche [mappatura e prove hardware](docs/hardware-shutdown.md). La politica delle label, mount RO/RW, installer e unità systemd restano invariati; hard sleep e mount seguono la semantica descritta sopra. Non sono introdotti interpreti o dipendenze aggiuntive.
 
-`release usb:PORT` rinuncia esplicitamente alla prenotazione di un disco in hard sleep o recovery-required. Accetta anche l'identificativo peer non ambiguo. Verifica controller, porta foglia e peer reciproco prima di riabilitare le porte; non richiede che il disco originale sia collegato, non verifica l'identità di un eventuale sostituto e non monta, smonta o invia comandi ATA. Il record viene eliminato solo dopo il successo di entrambe le riabilitazioni. In caso di errore rimane disponibile per un nuovo tentativo; se la topologia è cambiata, non aggira i controlli, e può essere necessario il ciclo di alimentazione dell'hub a VM spenta. Non opera su porte prive di prenotazione. Una porta rilasciata torna disponibile per la normale scoperta; attendere la comparsa del nuovo dispositivo in `list`/`lsblk` prima di `rescan` o `enable`. Un eventuale flag disabled valido della stessa istanza rimane in vigore: usare `enable` per riattivarla. Il comando è utilizzabile anche a servizio fermo.
-
-`release --stale` rimuove esclusivamente i record di proprietà dei mount quando non esiste alcun mount sul percorso o sotto di esso, e i flag disabled relativi a dischi scomparsi o a diskseq non più corrispondenti. Non rimuove directory, mount attivi (anche estranei), flag disabled dell'istanza corrente, prenotazioni hard sleep o drop-in systemd. Non modifica file sui dischi. Opera nella stessa mount namespace di NAS-USB e può essere eseguito anche a servizio fermo. Nessuna pulizia automatica: l'operatore sceglie quando intervenire, dopo aver verificato lo stato ed escluso operazioni concorrenti. In caso di mount residuo occorre prima risolverlo con gli strumenti ordinari; non forzare l'unmount. La politica dei nomi rimane identica alla 0.3.1: è responsabilità dell'utente adottare label univoche per avere percorsi stabili.
-
-### Collaudo recovery
-
-Con un disco di prova, sostituire `usb:9-1.3` con la porta effettiva:
-
-```sh
-sudo nas-usb disable usb:9-1.3 --hard
-sudo nas-usb release usb:9-1.3
-sudo nas-usb list
-# Attendere che la porta e il nuovo device siano visibili; nessun mount implicito.
-sudo nas-usb rescan
-sudo nas-usb list
-```
-
-Ripetere con porta vuota o con disco sostituito mentre la porta è disabilitata, usando media di prova. Verificare che wake/enable accettino la nuova enumerazione e che rescan non risvegli una porta ancora riservata.
-
-## Novità 0.4.0 — procedure di lifecycle
-
-Vedi anche [mappatura e prove hardware](docs/hardware-shutdown.md). La politica delle label, mount RO/RW, installer e unità systemd restano invariati; hard sleep segue la semantica 0.5.3. Non sono introdotti interpreti o dipendenze aggiuntive.
-
-Le sole configurazioni nuove sono `on_start` e `on_stop`: sequenze non vuote di nomi di procedure separate da spazi, eseguite nell'ordine indicato. Sono dati, mai codice shell; nomi sconosciuti o espressioni vengono rifiutati prima di eseguire qualsiasi procedura. Default (anche nei file di configurazione precedenti):
+Le configurazioni di lifecycle sono `on_start` e `on_stop`: sequenze non vuote di nomi di procedure separate da spazi, eseguite nell'ordine indicato. Sono dati, mai codice shell; nomi sconosciuti o espressioni vengono rifiutati prima di eseguire qualsiasi procedura. Default (anche nei file di configurazione precedenti):
 
 ```ini
 on_start=none
@@ -214,7 +188,7 @@ Start esegue la sequenza prima della normale attesa, discovery, mount RO e impos
 |---|---|
 | `none` | Nessuna operazione opzionale |
 | `standby-all` | Standby ATA dei dischi gestiti, solo se non montati, senza holder/swap |
-| `hard-sleep-all` | Hard sleep per ogni disco gestito con l'implementazione esistente (unmount, standby, prenotazione, porte/peer) |
+| `hard-sleep-all` | Hard sleep per ogni disco gestito con l'implementazione esistente (unmount, standby, porte/peer) |
 | `wake-all` | Recupero porte degli hub esterni e wake ATA dei dischi gestiti; nessun mount diretto, automount possibile per nuovi eventi |
 | `usb-root-disable` | Disabilita le porte dei root hub appartenenti al controller configurato, inclusi peer |
 | `usb-root-enable` | Riabilita le stesse porte |
@@ -225,7 +199,7 @@ Hard sleep/wake non sono sinonimi di scrittura raw su porte USB: includono i con
 
 Le operazioni root hub/PCI sono deliberatamente controller-wide, per un controller dedicato. Ricavano le porte a runtime dal PCI configurato, non dagli indirizzi USB della macchina di prova. Disabilitazione/riabilitazione root hub eseguita SuperSpeed prima, poi USB2, verificando i peer esposti e il valore sysfs. PCI bind/unbind supporta il driver xHCI collaudato, senza reset PCI o scritture negli stati energetici. Se già nello stato richiesto, il comando non ripete la transizione. In caso di errore parziale il nuovo stato resta osservabile e la transizione può essere ritentata dopo la diagnosi.
 
-Per una transizione controller-wide effettiva non devono essere presenti mount residui, mount/swap/holder sui dispositivi del controller, dispositivi a blocchi non gestiti o interfacce USB diverse da hub/storage. Le prenotazioni complete in hard sleep non impediscono la disconnessione controller-wide, quelle incomplete sì. Il successivo startup recupera la topologia corrente senza riutilizzare i vecchi percorsi. Scegliere normalmente un livello di isolamento; lo shutdown controller-wide non deve risvegliare dischi già in hard sleep. In particolare non estendere il guard delle porte foglia alle porte di cascata. Non operare su un controller condiviso con periferiche essenziali. Il lock già esistente serializza le procedure, ma non elimina race con processi esterni o hotplug; verificare il controller dedicato e non eseguire operazioni esterne concorrenti.
+Per una transizione controller-wide effettiva non devono essere presenti mount residui, mount/swap/holder sui dispositivi del controller, dispositivi a blocchi non gestiti o interfacce USB diverse da hub/storage. Le porte completamente disabilitate e prive di dispositivo non impediscono la disconnessione controller-wide; stati parziali o non verificabili sì. Il successivo startup recupera la topologia corrente senza riutilizzare i vecchi percorsi. Scegliere normalmente un livello di isolamento; lo shutdown controller-wide non deve risvegliare dischi già in hard sleep. In particolare non estendere il guard delle porte foglia alle porte di cascata. Non operare su un controller condiviso con periferiche essenziali. Il lock già esistente serializza le procedure, ma non elimina race con processi esterni o hotplug; verificare il controller dedicato e non eseguire operazioni esterne concorrenti.
 
 Esempi di strategie alternative, non cumulative:
 
@@ -253,6 +227,6 @@ sudo nas-usb procedure pci-bind
 
 Questi comandi sono esempi delle singole operazioni, non una sequenza da eseguire alla cieca. Per le operazioni globali prima smontare i dischi in modo ordinato e verificare lo stato. Dopo riabilitazione/bind attendere l'enumerazione prima di rescan, oppure usare il normale start. La procedura non modifica lo stato systemd o monta dischi. La disconnessione logica non garantisce il distacco elettrico VBUS; il risultato sui piatti dipende dall'hardware.
 
-### Collaudo incrementale 0.4.0
+### Collaudo delle procedure
 
-Eseguire `sh -n nas-usb` e `dash test-nas-usb.sh` prima dell'installazione. Mantenere la 0.3.2 disponibile per rollback. Verificare default e `none`, poi la strategia hard sleep (stop/start stesso boot e VM shutdown), poi root e PCI separatamente: start/stop, dispositivi e mount, peer e driver, piatti dopo VM shutdown con hub alimentato; riconnessione allo startup e normale mount RO. Provare anche un filesystem occupato: nessuna disconnessione globale deve avvenire se il cleanup non è riuscito. Non forzare lo shutdown o il mount. I test simulati non dimostrano il comportamento elettrico né il risultato della nuova integrazione sulla VM.
+Eseguire `sh -n nas-usb` e `dash test-nas-usb.sh` prima dell'installazione. Mantenere la versione precedente disponibile per rollback. Verificare default e `none`, poi la strategia hard sleep (stop/start stesso boot e VM shutdown), poi root e PCI separatamente: start/stop, dispositivi e mount, peer e driver, piatti dopo VM shutdown con hub alimentato; riconnessione allo startup e normale mount RO. Provare anche un filesystem occupato: nessuna disconnessione globale deve avvenire se il cleanup non è riuscito. Non forzare lo shutdown o il mount. I test simulati non dimostrano il comportamento elettrico né il risultato della nuova integrazione sulla VM.
