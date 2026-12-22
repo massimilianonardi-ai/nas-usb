@@ -1,0 +1,24 @@
+name: NAS-USB hard sleep candidate validation
+on:
+  push:
+    branches: [validation/hard-sleep-0.5.3-final]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        run: |
+          git clone https://github.com/massimilianonardi-ai/nas-usb.git candidate
+          git -C candidate fetch origin validation/hard-sleep-0.5.3-final
+          git -C candidate checkout --detach 7701aa398ad4bd45d2d988c7ddf1095b4cf33124
+          git -C candidate rev-parse HEAD
+      - name: Syntax and regression suite
+        working-directory: candidate
+        run: |
+          sh -n nas-usb
+          sh -n install.sh
+          sh -n test-nas-usb.sh
+          dash test-nas-usb.sh
