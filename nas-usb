@@ -525,22 +525,15 @@ restore_ports() (
     i=0
     while [ "$i" -lt 7 ]; do
         changed=no
-        for u in "$SYS/bus/usb/devices/"*; do
-            [ -e "$u" ] || continue
-            h=$(readlink -e "$u") || continue
-            case $h in "$pci"/usb*/*) :;; *) continue;; esac
-            [ "$(cat "$h/bDeviceClass" 2>/dev/null)" = 09 ] || continue
-            name=${h##*/}
-            for p in "$h/$name:1.0/$name"-port*; do
-                [ -d "$p" ] || continue
-                [ "$(cat "$p/disable" 2>/dev/null)" = 1 ] || continue
-                peer=$(peer_port "$p") && open_ports "$p" "$peer" || {
-                    fail "Startup port recovery failed: $p"
-                    exit 4
-                }
-                log "Restored USB port: $p"
-                changed=yes
-            done
+        ports=$(external_ports) || exit 4
+        for p in $ports; do
+            [ "$(cat "$p/disable" 2>/dev/null)" = 1 ] || continue
+            peer=$(peer_port "$p") && open_ports "$p" "$peer" || {
+                fail "Startup port recovery failed: $p"
+                exit 4
+            }
+            log "Restored USB port: $p"
+            changed=yes
         done
         [ "$changed" != no ] || exit 0
         sleep 1
@@ -876,7 +869,7 @@ main() {
     [ "$(id -u)" = 0 ] || { fail 'Run with sudo'; return 1; }
     case $action in start|stop) systemctl "$action" nas-usb.service; return;; controllers) disks ''; return;; esac
     config || return 1
-    [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ "$(stat -c '%u:%a' "$ROOT")" = 0:755 ] || { fail 'Expected root-managed_mount mode 0755 /srv/nas'; return 1; }
+    [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ "$(stat -c '%u:%a' "$ROOT")" = 0:755 ] || { fail 'Expected root-owned mode 0755 /srv/nas'; return 1; }
     mkdir -p "$RUN/disabled" || return 1
     exec 9>"$RUN/lock" || return 1
     case $action in
