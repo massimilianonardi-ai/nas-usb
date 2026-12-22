@@ -1,7 +1,7 @@
-# NAS-USB — riferimento delle interfacce v0.4.0
+# NAS-USB — riferimento delle interfacce v0.5.0
 
-Stato: interfaccia confermata dall'operatore, 2026-12-20.
-Implementazione di riferimento: commit c0734202e3a150e557fac78877dc16a68d2465a7.
+Stato: hotplug automatico approvato 2026-12-22; collaudo reale da completare.
+Baseline fisicamente validata: v0.4.0, commit c0734202e3a150e557fac78877dc16a68d2465a7.
 Questo documento descrive l'interfaccia effettivamente implementata, non nuove funzionalità.
 Il [README](../README.md) contiene installazione, architettura e indicazioni operative; le [prove hardware](hardware-shutdown.md) documentano la topologia e le evidenze sperimentali.
 
@@ -18,7 +18,7 @@ Sintassi generale: `nas-usb COMANDO [ARGOMENTI]`. Tutti i comandi operativi rich
 | `status` | Mostra ActiveState systemd, dischi, diskseq, indirizzi USB, modalità e percorsi di mount, disabilitazioni e prenotazioni hard sleep/recovery. Con servizio inattivo mostra service-inactive per i dischi connessi. |
 | `list` | Inventario come status, senza riga ActiveState, con proprietà ID_FS_TYPE, ID_FS_LABEL e ID_FS_UUID in cache udev. Non è una scansione di nuove partizioni né un mount. |
 | `controllers` | Elenca nome kernel, diskseq e indirizzo PCI dei dischi dietro hub esterni, senza richiedere un controller già configurato. Non è un elenco generale dei controller PCI USB. |
-| `rescan` | Attende udev, scopre i dischi del controller configurato, monta RO i filesystem supportati non montati, applica il timer; esclude dischi soft-disabled e porte riservate. Può rimontare volumi smontati manualmente. Nessun hotplug automatico. |
+| `rescan` | Attende udev, scopre i dischi del controller configurato, monta RO i filesystem supportati non montati, applica il timer; esclude dischi soft-disabled e porte riservate. Può rimontare volumi smontati manualmente. Hotplug automatico su evento add dalla 0.5.0. |
 
 ### Dischi e stato energetico
 
@@ -65,7 +65,7 @@ Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collision
 | `-h`, `--help` | Mostra la sintassi CLI. |
 | `--version` | Stampa la versione. |
 
-`_start` e `_stop` sono entrypoint interni systemd, non comandi pubblici per l'operatore.
+`_start`, `_stop` e `_hotplug VOLUME-DISKSEQ` sono entrypoint interni systemd, non comandi pubblici. La regola udev 90-nas-usb.rules avvia nas-usb-hotplug@.service su evento add USB con filesystem riconosciuto. Il servizio verifica stato active sotto lock, scope, diskseq, disabilitazioni e prenotazioni; monta solo il nuovo volume RO e imposta il timer ATA. I mount esistenti non vengono sondati. Nessun avvio implicito di NAS-USB. Rescan resta disponibile. Il comando release non monta direttamente, ma una nuova enumerazione può innescare automount.
 
 ### Identificatori
 
@@ -172,13 +172,13 @@ Gli ultimi due parametri possono essere omessi nei file di configurazione preced
 | Mount iniziale | RO |
 | Timeout singolo comando run | 45 s, kill grace 3 s |
 | Timeout systemd start/stop | 900 s ciascuno |
-| Lock durante stop | 60 s; altre operazioni non bloccanti |
+| Lock | Stop: 60 s; hotplug: 600 s; altre operazioni non bloccanti |
 | udev settle | 20 s |
 | Persistenza | soft-disable fino a start, hard record nello stesso boot, nessun inventario persistente |
 
 ## 4. Decisione di consolidamento
 
-L'operatore ha confermato il mantenimento integrale dei nomi e delle semantiche della 0.4.0. Le rinomine esplorate (power-status, cleanup, disks-*, pci_controller, startup_wait_seconds, mount_gid, usb_timeout_seconds) non sono approvate né implementate. Non sono alias o chiavi accettate. Nessun nuovo comando, parametro, refactoring o modifica alla logica. L'interfaccia è congelata per il collaudo; la fase seguente è esclusivamente la validazione sulla VM, salvo correzione di difetti effettivamente rilevati.
+L'operatore ha confermato il mantenimento integrale dei nomi e delle semantiche della 0.4.0. Le rinomine esplorate (power-status, cleanup, disks-*, pci_controller, startup_wait_seconds, mount_gid, usb_timeout_seconds) non sono approvate né implementate. Non sono alias o chiavi accettate. La 0.5.0 aggiunge solo l'automount su evento add approvato; nessun nuovo comando pubblico o parametro.
 
 ## 5. Riferimento di validazione
 

@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.4.0
+VERSION=0.5.0
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -535,6 +535,53 @@ $snapshot
 END
     exit "$rc"
 )
+# Process a single filesystem add event under the ordinary NAS-USB lock.
+hotplug_volume() (
+    n=$1
+    seq=${n##*-}
+    n=${n%-*}
+    if ! printf '%s\n' "$n" | grep -Eq '^sd[a-z]+[0-9]*$' ||
+       [ "$1" != "$n-$seq" ] || ! number "$seq"; then
+        fail "Invalid hotplug instance: $1"
+        exit 1
+    fi
+    state=$(systemctl show -p ActiveState --value nas-usb.service) || {
+        fail "Cannot determine NAS-USB state for hotplug: $1"
+        exit 2
+    }
+    [ "$state" = active ] || exit 0
+    d=$(printf '%s\n' "$n" | sed 's/[0-9]*$//')
+    [ "$(scope "$d" 2>/dev/null)" = "$controller" ] || exit 0
+    [ "$(cat "$SYS/class/block/$d/device/type" 2>/dev/null)" = 0 ] || exit 0
+    [ "$(cat "$SYS/class/block/$d/diskseq" 2>/dev/null)" = "$seq" ] || exit 0
+    [ -e "$SYS/class/block/$n" ] || exit 0
+    [ ! -f "$RUN/disabled/$d.$seq" ] || exit 0
+    ! hard_record_for_disk "$d" >/dev/null || exit 0
+    verify "$d" "$seq" "$n" || exit 3
+    old=$(mounts "$n") || {
+        fail "Cannot inspect hotplug mounts: $n"
+        exit 4
+    }
+    if [ -n "$old" ]; then
+        owned "$d" "$seq" "$n" "$old" || {
+            fail "Foreign/multiple hotplug mounts: $n"
+            exit 5
+        }
+        # The startup scan or an earlier event already mounted this volume.
+        exit 0
+    fi
+    fs=$(probe "$n" TYPE 2>/dev/null) || {
+        fail "Cannot identify hotplug filesystem: $n"
+        exit 6
+    }
+    supported "$fs" || exit 0
+    mount_volume "$d" "$seq" "$n" ro || exit 7
+    verify "$d" "$seq" "$d" || exit 8
+    if ! run hdparm -S "$(timer "$standby_minutes")" "/dev/$d"; then
+        log "Hotplug standby timer failed: $d"
+    fi
+)
+
 stop_all() (
     snapshot=$(disks "$controller") || exit 1
     rc=0
@@ -758,6 +805,7 @@ main() {
     action=${1:-}; [ "$#" -eq 0 ] || shift
     case $action in --version) echo "$VERSION"; return;; -h|--help) usage; return;; esac
     case $action in start|stop|controllers|list|status|rescan|_start|_stop) [ "$#" = 0 ] || return 2;;
+        _hotplug) [ "$#" = 1 ] && [ -n "$1" ] || return 2;;
         procedure) [ "$#" = 1 ] && procedure_known "$1" || return 2;;
         release) [ "$#" = 1 ] || return 2; case $1 in usb:*) :;; --stale) :;; *) return 2;; esac;;
         disable) [ "$#" = 1 ] || { [ "$#" = 2 ] && [ "$2" = --hard ]; } || return 2; [ -n "$1" ] || return 2;;
@@ -770,7 +818,11 @@ main() {
     [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ "$(stat -c '%u:%a' "$ROOT")" = 0:755 ] || { fail 'Expected root-owned mode 0755 /srv/nas'; return 1; }
     mkdir -p "$RUN/mounts" "$RUN/disabled" "$RUN/hard" || return 1
     exec 9>"$RUN/lock" || return 1
-    if [ "$action" = _stop ]; then flock -w 60 9; else flock -n 9; fi || { fail 'Another operation in progress'; return 1; }
+    case $action in
+        _stop) flock -w 60 9;;
+        _hotplug) flock -w 600 9;;
+        *) flock -n 9;;
+    esac || { fail "Another operation in progress: $action"; return 1; }
     case $action in
         list|status) if [ "$action" = status ]; then printf 'Service: %s\n' "$(systemctl show -p ActiveState --value nas-usb.service)"; fi; report "$action"; return;;
         _start)
@@ -781,6 +833,7 @@ main() {
             if [ "$on_stop" = standby-all ]; then stop_all; return; fi
             stop_all unmount-only || { log 'Cleanup incomplete; stop procedures skipped'; return 1; }
             procedures_run "$on_stop"; return;;
+        _hotplug) hotplug_volume "$1"; return;;
         procedure) procedures_run "$1"; return;;
         release) if [ "$1" = --stale ]; then release_stale; else release_port "$1"; fi; return;;
     esac

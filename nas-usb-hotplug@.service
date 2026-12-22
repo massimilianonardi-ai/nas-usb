@@ -1,0 +1,10 @@
+[Unit]
+Description=NAS-USB hotplug %i
+After=nas-usb.service
+PartOf=nas-usb.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nas-usb _hotplug %i
+TimeoutStartSec=900
+UMask=0077

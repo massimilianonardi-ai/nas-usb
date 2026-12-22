@@ -1,0 +1,2 @@
+# Filesystem add events; the service verifies scope and disk generation.
+ACTION=="add", SUBSYSTEM=="block", SUBSYSTEMS=="usb", KERNEL=="sd*", ENV{ID_FS_USAGE}=="filesystem", ENV{DISKSEQ}=="?*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="nas-usb-hotplug@%k-$env{DISKSEQ}.service"

@@ -623,5 +623,97 @@ policy_cli_invalid() {
     ! main procedure 'none pci-unbind' && ! main procedure unknown && ! main procedure none extra && [ ! -s "$T/hcase/commands" ]
 }
 check 'manual procedure takes exactly one known parameter-free name' policy_cli_invalid
+# Hotplug: real entrypoint, simulated device and mount I/O.
+hotplug_fixture() {
+    hard_fixture; cli_fixture
+    systemctl() {
+        case $* in
+            'show -p ActiveState --value nas-usb.service') printf '%s\n' "${HOTPLUG_STATE:-active}";;
+            *) return 1;;
+        esac
+    }
+    probe() {
+        printf 'probe %s %s\n' "$1" "$2" >> "$T/hcase/commands"
+        [ "$2" = TYPE ] && printf '%s\n' "${HOTPLUG_FS:-ext4}"
+    }
+    mount_volume() {
+        printf 'mount-volume %s %s %s %s\n' "$@" >> "$T/hcase/commands"
+        [ "${FAIL_HOTPLUG_MOUNT:-no}" = no ]
+    }
+}
+hotplug_new() {
+    hotplug_fixture
+    : > "$MI"; rm -f "$RUN/mounts/film"
+    main _hotplug sda1-41 &&
+        [ "$(cat "$T/hcase/commands")" = "$(printf 'probe sda1 TYPE\nmount-volume sda 41 sda1 ro\nhdparm -S 241 /dev/sda')" ] &&
+        [ ! -e "$T/hcase/activated" ]
+}
+check 'hotplug mounts only event volume RO and sets its disk timer' hotplug_new
+hotplug_existing() {
+    hotplug_fixture
+    main _hotplug sda1-41 && [ ! -s "$T/hcase/commands" ]
+}
+check 'existing mount is no-op without probe or timer' hotplug_existing
+hotplug_stale() {
+    hotplug_fixture
+    main _hotplug sda1-40 && main _hotplug sdz1-42 && [ ! -s "$T/hcase/commands" ]
+}
+check 'hotplug ignores stale generation and absent device' hotplug_stale
+hotplug_disabled() {
+    hotplug_fixture
+    : > "$MI"; : > "$RUN/disabled/sda.41"
+    main _hotplug sda1-41 && [ ! -s "$T/hcase/commands" ]
+}
+check 'hotplug respects manual soft disable' hotplug_disabled
+hotplug_reserved() {
+    hotplug_fixture
+    : > "$MI"; mkdir -p "$old_record"
+    printf '%s\n' "$p2" > "$old_record/port"
+    printf '%s\n' "$p3" > "$old_record/peer"
+    main _hotplug sda1-41 && [ ! -s "$T/hcase/commands" ]
+}
+check 'hotplug respects reserved USB port' hotplug_reserved
+hotplug_inactive() {
+    hotplug_fixture
+    : > "$MI"; HOTPLUG_STATE=inactive
+    main _hotplug sda1-41 && [ ! -s "$T/hcase/commands" ] &&
+    HOTPLUG_STATE=deactivating main _hotplug sda1-41 && [ ! -s "$T/hcase/commands" ]
+}
+check 'hotplug skips stopped or stopping NAS-USB' hotplug_inactive
+hotplug_foreign() {
+    hotplug_fixture
+    other=$SYS/devices/pci0000:00/0000:00:06.0/usb8/8-1/8-1.2/block/sdb
+    mkdir -p "$other/device"
+    printf '09\n' > "$SYS/devices/pci0000:00/0000:00:06.0/usb8/8-1/bDeviceClass"
+    printf '0\n' > "$other/device/type"
+    printf '51\n' > "$other/diskseq"
+    ln -s "$other" "$SYS/class/block/sdb"
+    main _hotplug sdb-51 && [ ! -s "$T/hcase/commands" ]
+}
+check 'hotplug ignores another controller' hotplug_foreign
+hotplug_unsupported() {
+    hotplug_fixture
+    : > "$MI"; HOTPLUG_FS=btrfs
+    main _hotplug sda1-41 && [ "$(cat "$T/hcase/commands")" = 'probe sda1 TYPE' ]
+}
+check 'unsupported filesystem is skipped' hotplug_unsupported
+hotplug_mount_failure() {
+    hotplug_fixture
+    : > "$MI"; FAIL_HOTPLUG_MOUNT=yes
+    ! main _hotplug sda1-41 && ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'failed mount does not set timer' hotplug_mount_failure
+hotplug_whole_disk() {
+    hotplug_fixture
+    : > "$MI"; rm -f "$SYS/class/block/sda1" "$RUN/mounts/film"
+    main _hotplug sda-41 &&
+        [ "$(cat "$T/hcase/commands")" = "$(printf 'probe sda TYPE\nmount-volume sda 41 sda ro\nhdparm -S 241 /dev/sda')" ]
+}
+check 'whole disk filesystem event' hotplug_whole_disk
+hotplug_bad_instance() {
+    hotplug_fixture
+    ! main _hotplug sda1 && ! main _hotplug 'sda1-41;bad' && [ ! -s "$T/hcase/commands" ]
+}
+check 'malformed hotplug instance rejected' hotplug_bad_instance
 printf '%s passed, %s failed\n' "$pass" "$fail_count"
 [ "$fail_count" = 0 ]

@@ -1,4 +1,4 @@
-# NAS-USB 0.4.0 — implementazione POSIX shell
+# NAS-USB 0.5.0 — implementazione POSIX shell
 
 Sostituisce integralmente la versione Python 0.1.0. Il programma, l'installer e i test sono script `#!/bin/sh` con sintassi POSIX; nessuna dipendenza da Python, Bash, jq, librerie aggiuntive o interpreti applicativi. Gli strumenti Linux usati (systemd, udev, sysfs, util-linux, GNU coreutils, hdparm) sono volutamente specifici della piattaforma. Non è un software portabile su altri kernel.
 
@@ -31,9 +31,22 @@ on_stop=standby-all
 
 Indirizzo PCI esemplificativo: usare quello visto **nel guest**. `controllers` mostra nome kernel, diskseq e controller dei dischi dietro hub; collegare un disco di prova prima di eseguirlo. `startup_wait` è una grazia iniziale 0–60 secondi, seguita da udev settle; in assenza di inventario atteso non si può garantire che tutti i dischi siano già stati rilevati. `standby_minutes`: 0, 1–20, 30, 60, 90, 120. `gid`: gruppo numerico per NTFS, FAT ed exFAT, inizialmente root; ext e XFS mantengono i permessi nativi. `wake_timeout`: 1–300 secondi di polling per riconoscimento del disco o disconnessione (oltre al tempo delle operazioni di sistema). Default 30, anche con una configurazione precedente. La configurazione è letta come dati, mai eseguita.
 
+## Hotplug automatico (0.5.0)
+
+L'installer installa `90-nas-usb.rules` e `nas-usb-hotplug@.service` e ricarica udev e systemd, senza generare eventi sintetici. Il normale evento add USB con filesystem identificato avvia un oneshot con nome volume e diskseq. Sotto il lock esistente (attesa massima 600 secondi), NAS-USB verifica servizio attivo, controller/hub, identità, disabilitazioni e prenotazioni. Monta solo il nuovo volume in RO con le funzioni esistenti e imposta il timer ATA del disco. Un volume già montato non viene sondato o rimontato. After e PartOf coordinano il servizio temporaneo con NAS-USB, senza avviarlo implicitamente.
+
+Il riconoscimento del filesystem deve avvenire nell'evento add; per errori o eventi mancati resta disponibile rescan manuale. Un release della porta può generare un normale add e quindi automount. Disable resta il comando di espulsione sicura. Nessuna modifica alle directory residue, ai permessi o alle verifiche hard sleep.
+
+```sh
+sudo journalctl -b -u 'nas-usb-hotplug@*.service' --no-pager
+sudo nas-usb status
+```
+
+Collaudo con dischi di prova: collegamento a servizio attivo senza rescan, più partizioni e dischi, disable e reinserimento, servizio fermo, startup/shutdown e propagazione ai container. Le prove simulate non verificano il comportamento udev/systemd e l'hardware reale.
+
 ## CLI
 
-Per il riferimento dettagliato consolidato di CLI, procedure, configurazione, identificatori e semantica degli eventi, vedere [docs/interface.md](docs/interface.md). I nomi e i comportamenti della 0.4.0 sono confermati senza rinomine.
+Per il riferimento dettagliato consolidato di CLI, procedure, configurazione, identificatori e semantica degli eventi, vedere [docs/interface.md](docs/interface.md). I comandi pubblici e la configurazione della 0.4.0 restano invariati.
 
 | Comando | Comportamento |
 |---|---|
@@ -54,7 +67,7 @@ Per il riferimento dettagliato consolidato di CLI, procedure, configurazione, id
 | `procedure NAME` | Esegue una procedura senza parametri, anche a servizio fermo |
 | `power TARGET` | hdparm -C anche a servizio fermo; per hard sleep mostra lo stato USB e ATA sconosciuto |
 
-Target: nome kernel, `/dev/sdX`, `/dev/sdX1` oppure UUID/label univoca (nomi che sembrano nomi kernel sono riservati a questi ultimi). Per UUID/label si leggono le proprietà in cache udev; se non disponibili usare il nome kernel. Per i comandi su disco (anche `remount` del disco intero) usare anche `usb:9-1.3` (esempio), stampato da `disable --hard` e `list`, sia a disco connesso sia in hard sleep. Il peer reciproco è accettato quando identificabile senza ambiguità. Un target USB indica una posizione, non l’identità permanente del disco: la verifica dell’identità in hard sleep resta obbligatoria. Per `mount`/`unmount` usare invece un target di volume. Non utilizzare un vecchio nome `/dev/sdX` dopo la disconnessione. Le modalità RW e lo stato soft-disabled non persistono oltre il riavvio del servizio. Le prenotazioni delle porte hard sleep persistono nello stesso boot anche dopo stop/start del servizio; non sono persistenti tra riavvii di Ubuntu. Rescan può rimontare una partizione smontata manualmente. Remount di un disco opera su tutte le partizioni supportate già montate, non è atomico. Non è previsto hotplug automatico; `rescan` è esplicito.
+Target: nome kernel, `/dev/sdX`, `/dev/sdX1` oppure UUID/label univoca (nomi che sembrano nomi kernel sono riservati a questi ultimi). Per UUID/label si leggono le proprietà in cache udev; se non disponibili usare il nome kernel. Per i comandi su disco (anche `remount` del disco intero) usare anche `usb:9-1.3` (esempio), stampato da `disable --hard` e `list`, sia a disco connesso sia in hard sleep. Il peer reciproco è accettato quando identificabile senza ambiguità. Un target USB indica una posizione, non l’identità permanente del disco: la verifica dell’identità in hard sleep resta obbligatoria. Per `mount`/`unmount` usare invece un target di volume. Non utilizzare un vecchio nome `/dev/sdX` dopo la disconnessione. Le modalità RW e lo stato soft-disabled non persistono oltre il riavvio del servizio. Le prenotazioni delle porte hard sleep persistono nello stesso boot anche dopo stop/start del servizio; non sono persistenti tra riavvii di Ubuntu. Rescan può rimontare una partizione smontata manualmente. Remount di un disco opera su tutte le partizioni supportate già montate, non è atomico. Dalla 0.5.0 il mount automatico su evento add è attivo; rescan resta disponibile.
 
 ## Mount e arresto
 
