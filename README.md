@@ -1,4 +1,4 @@
-# NAS-USB 0.5.1 — implementazione POSIX shell
+# NAS-USB 0.5.2 — implementazione POSIX shell
 
 Sostituisce integralmente la versione Python 0.1.0. Il programma, l'installer e i test sono script `#!/bin/sh` con sintassi POSIX; nessuna dipendenza da Python, Bash, jq, librerie aggiuntive o interpreti applicativi. Gli strumenti Linux usati (systemd, udev, sysfs, util-linux, GNU coreutils, hdparm) sono volutamente specifici della piattaforma. Non è un software portabile su altri kernel.
 
@@ -44,9 +44,9 @@ sudo nas-usb status
 
 Collaudo con dischi di prova: collegamento a servizio attivo senza rescan, più partizioni e dischi, disable e reinserimento, servizio fermo, startup/shutdown e propagazione ai container. Le prove simulate non verificano il comportamento udev/systemd e l'hardware reale.
 
-## Mountpoint temporanei (0.5.1)
+## Mountpoint temporanei (0.5.2)
 
-Dopo uno smontaggio riuscito (unmount, disable, hard sleep o stop), NAS-USB rimuove con `rmdir` soltanto la directory vuota che ha creato e di cui conserva l'identità (device, inode e data di creazione) in `/run/nas-usb/dirs/`. Una directory preesistente non viene acquisita come proprietà NAS-USB solo perché utilizzata come mountpoint. Se l'identità non è disponibile o non corrisponde, il percorso è un symlink, contiene dati, mount o riferimenti che impediscono la rimozione, la directory resta. Un errore di sola rimozione viene segnalato ma non impedisce lo standby dopo unmount riuscito. Il cambio RO/RW mantiene directory e percorso anche durante il tentativo di ripristino. La conoscenza delle directory è limitata al boot corrente; dopo perdita del record non si cancella. Nessuna scansione o pulizia generale di /srv/nas, nessun cambiamento ai drop-in systemd. Le directory delle versioni precedenti restano fino a intervento esplicito dell'operatore.
+Dopo uno smontaggio riuscito (unmount, disable, hard sleep o stop), NAS-USB rimuove con `rmdir` il mountpoint vuoto appena smontato, indipendentemente da chi abbia creato la directory. Il percorso deriva dal mount effettivo, verificato come gestito da NAS-USB. Se rimangono mount o non è possibile verificare il loro stato, non tenta la rimozione; se la directory non è vuota, è un symlink o non è rimovibile, la conserva. Un errore di sola rimozione viene segnalato ma non impedisce lo standby dopo unmount riuscito. Il cambio RO/RW mantiene il percorso anche durante il tentativo di ripristino. Nessun registro separato delle directory, nessuna pulizia generale di /srv/nas. Le directory non utilizzate da un mount appena smontato non vengono toccate.
 
 ## CLI
 
