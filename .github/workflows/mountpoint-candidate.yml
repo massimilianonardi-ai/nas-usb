@@ -1,0 +1,30 @@
+name: NAS-USB mountpoint candidate validation
+on:
+  push:
+    branches: [validation/mountpoint-0.5.1]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        run: |
+          git clone https://github.com/massimilianonardi-ai/nas-usb.git candidate
+          git -C candidate fetch origin validation/mountpoint-0.5.1
+          git -C candidate checkout --detach 15d3a42d1bc6b1da8d325eb043a5aa5814d43479
+          git -C candidate rev-parse HEAD
+      - name: Syntax and regression suite
+        working-directory: candidate
+        run: |
+          sh -n nas-usb
+          sh -n install.sh
+          sh -n test-nas-usb.sh
+          dash test-nas-usb.sh
+      - name: Validate udev and systemd configuration syntax
+        working-directory: candidate
+        run: |
+          udevadm verify 90-nas-usb.rules
+          sudo install -m 0755 nas-usb /usr/local/sbin/nas-usb
+          systemd-analyze verify ./nas-usb.service ./nas-usb-hotplug@.service
