@@ -786,6 +786,30 @@ hard_no_fingerprint()
     hard_disable sda 41 && [ -d "$old_record" ] && [ ! -e "$old_record/identity" ]
 }
 check 'hard sleep needs no cached fingerprint or serial' hard_no_fingerprint
+reconnect_bad_new_peer()
+{
+    hard_fixture
+    rm -f "$p2/peer" "$p3/peer"
+    hard_disable sda 41 || return 1
+    ln -s "$T/missing-peer" "$p2/peer"
+    : > "$T/hcase/commands"
+    ! hard_reconnect "$old_record" && [ -d "$old_record" ] && [ ! -s "$T/hcase/commands" ]
+}
+check 'broken peer cannot be treated as an absent peer' reconnect_bad_new_peer
+reconnect_disappeared_hub()
+{
+    enter_hard || return 1
+    sleep() { rm -rf -- "$h2" "$h3"; }
+    ! hard_reconnect "$old_record" && [ -d "$old_record" ]
+}
+check 'disappeared hub is not reported as empty enabled port' reconnect_disappeared_hub
+startup_no_root()
+{
+    enter_hard || return 1
+    rm -rf -- "$pci/usb1" "$pci/usb2"
+    ! restore_ports && [ -d "$old_record" ]
+}
+check 'startup without root hub retains recovery record' startup_no_root
 # Real directory operations; simulated mount I/O and disk identity.
 cleanup_fixture()
 {

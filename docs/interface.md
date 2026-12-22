@@ -101,7 +101,7 @@ Start/stop delegano a systemctl; controllers non richiede config valida. Gli alt
 | pci-unbind | PCI/xHCI | Scrive il BDF configurato in /sys/bus/pci/drivers/xhci_hcd/unbind; verifica scomparsa del collegamento al driver. Root hub e sottotopologia scompaiono. Non rimuove il PCI, non effettua reset o transizioni D3 esplicite. |
 | pci-bind | PCI/xHCI | Scrive il BDF configurato in /sys/bus/pci/drivers/xhci_hcd/bind e verifica il driver; il kernel può enumerare di nuovo i bus. Nessun mount implicito. |
 
-Le procedure bulk tentano i diversi dischi anche se uno fallisce e restituiscono errore aggregato. Le operazioni controller-wide che cambiano stato richiedono assenza di mount residui, mount/swap/holder, dischi non gestiti, interfacce non hub/storage ; le prenotazioni hard sleep complete non impediscono la disconnessione, quelle incomplete sì. La riattivazione non richiede la vecchia topologia. Root e PCI sono idempotenti quando già nello stato richiesto; eventuali transizioni parziali restano osservabili. Non implicano interruzione elettrica VBUS verificata.
+Le procedure bulk tentano i diversi dischi anche se uno fallisce e restituiscono errore aggregato. Le operazioni controller-wide che cambiano stato richiedono assenza di mount residui, mount/swap/holder, dischi non gestiti, interfacce non hub/storage; le prenotazioni hard sleep complete non impediscono la disconnessione, quelle incomplete sì. La riattivazione non richiede la vecchia topologia. Root e PCI sono idempotenti quando già nello stato richiesto; eventuali transizioni parziali restano osservabili. Non implicano interruzione elettrica VBUS verificata.
 
 ### Ambito dell'isolamento
 
@@ -119,7 +119,7 @@ Le procedure bulk tentano i diversi dischi anche se uno fallisce e restituiscono
 
 Solo start e stop. I valori on_start e on_stop sono sequenze non vuote di nomi noti, separate da spazi, validate come dati prima dell'esecuzione. Nessun parametro per le procedure, nessun eval o codice shell. L'errore di una procedura interrompe la sequenza; non esiste rollback automatico.
 
-- Start: on_start -> startup_wait -> recupero porte hub esterni dalla topologia corrente -> reset prenotazioni e soft-disable -> udev settle/discovery -> mount RO -> timer. I mount vengono tentati disco per disco; un errore dello scan viene registrato. Un errore di on_start o di recupero porte blocca il mount. Le porte root restano responsabilità delle procedure configurate.
+- Start: on_start -> startup_wait -> recupero porte hub esterni dalla topologia corrente -> reset prenotazioni e soft-disable -> udev settle/discovery -> mount RO -> timer. I mount vengono tentati disco per disco; un errore dello scan viene registrato. Un errore di on_start o di recupero porte (anche root hub assente) blocca il mount. Le porte root restano responsabilità delle procedure configurate.
 - Stop: unmount e verifica cleanup -> on_stop. Se cleanup incompleto non esegue la sequenza personalizzata. Caso particolare del default standby-all: preserva la sequenza originale unmount/standby per disco e tenta anche gli altri dischi in caso di errore. Un errore del servizio non impedisce necessariamente lo shutdown della VM. ExecStopPost può essere eseguito anche dopo startup fallito.
 - Manuale: procedure NAME esegue solo la procedura richiesta, non le operazioni implicite dell'evento. Ad esempio standby-all rifiuta un disco ancora montato.
 

@@ -419,7 +419,7 @@ hard_state() (
 # Restore the current port pair, never the identity of the former disk.
 open_ports() (
     p=$1; peer=$2
-    valid_port "$p" && [ "$(peer_port "$p")" = "$peer" ] || {
+    valid_port "$p" && actual_peer=$(peer_port "$p") && [ "$actual_peer" = "$peer" ] || {
         fail "USB topology changed: $p"
         exit 1
     }
@@ -453,12 +453,22 @@ END
             verify "$1" "$2" "$1" || exit 5
             q=$(port_for_disk "$1") || exit 5
             [ "$q" = "$p" ] || [ "$q" = "$peer" ] || exit 5
+            current=$(resolve_usb "usb:${r##*/}") && [ "$current" = "$1 $2 $1" ] || {
+                fail "USB disk changed or ambiguous after enumeration: $p"
+                exit 8
+            }
             rm -rf -- "$r" || exit 6
             printf '%s %s %s\n' "$1" "$2" "$1"
             exit 0
         fi
         sleep 1; i=$((i+1))
     done
+    # Do not mistake a disappeared hub or changed port for an empty port.
+    valid_port "$p" && actual_peer=$(peer_port "$p") && [ "$actual_peer" = "$peer" ] &&
+        [ "$(cat "$p/disable")" = 0 ] && { [ -z "$peer" ] || [ "$(cat "$peer/disable")" = 0 ]; } || {
+        fail "USB port unavailable after reconnect: $p"
+        exit 9
+    }
     # An empty enabled port is available for future ordinary hotplug.
     if [ ! -e "$p/device" ] && { [ -z "$peer" ] || [ ! -e "$peer/device" ]; }; then
         rm -rf -- "$r" || exit 6
@@ -482,6 +492,11 @@ restore_ports() (
     pci=$(readlink -e "$SYS/bus/pci/devices/$controller") || exit 1
     [ -d "$SYS/bus/usb/devices" ] || { fail 'USB topology unavailable'; exit 2; }
     run udevadm settle --timeout=20 || { fail 'USB enumeration incomplete'; exit 3; }
+    root_present=no
+    for bus in "$pci"/usb*; do
+        [ ! -d "$bus" ] || root_present=yes
+    done
+    [ "$root_present" = yes ] || { fail "No root hub on controller: $controller"; exit 8; }
     i=0
     while [ "$i" -lt 7 ]; do
         changed=no
