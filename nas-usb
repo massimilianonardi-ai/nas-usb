@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.5.2
+VERSION=0.5.3
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -296,26 +296,6 @@ peer_port() (
     valid_port "$p" && [ "$p" != "$1" ] && [ "$(readlink -e "$p/peer")" = "$1" ] || exit 1
     printf '%s\n' "$p"
 )
-# Stable identity for this session: USB address/serial + disk geometry and
-# cached filesystem UUIDs (never probe a sleeping disk merely for inventory).
-fingerprint() (
-    verify "$1" "$2" "$1" || exit 1
-    u=$(usb_device "$1") || exit 1
-    b=$SYS/class/block/$1
-    for f in idVendor idProduct serial; do printf '%s=' "$f"; cat "$u/$f" 2>/dev/null || printf '\n'; done
-    printf 'size='; cat "$b/size" || exit 1
-    for f in vendor model; do printf '%s=' "$f"; cat "$b/device/$f" 2>/dev/null || printf '\n'; done
-    ns=$(nodes "$1") || exit 1
-    for n in $ns; do
-        verify "$1" "$2" "$n" || exit 1
-        # udev properties are cached. Require successful lookup, not just enumeration.
-        info=$(udevadm info --query=property --path="$SYS/class/block/$n") || exit 1
-        part=$(cat "$SYS/class/block/$n/partition" 2>/dev/null || echo disk)
-        size=$(cat "$SYS/class/block/$n/size") || exit 1
-        printf 'part=%s size=%s\n' "$part" "$size"
-        printf '%s\n' "$info" | grep -E '^ID_(FS_UUID|PART_ENTRY_UUID)=' | sort
-    done
-)
 # Find any reserved port that currently owns a connected disk. Never match
 # a remembered /dev/sdX: kernel names and diskseq change on enumeration.
 hard_record_for_disk() (
@@ -410,10 +390,6 @@ hard_disable() (
     [ ! -e "$RUN/hard/$key" ] && ! hard_record_for_disk "$d" >/dev/null || { fail 'Port already reserved'; exit 1; }
     tmp=$(mktemp -d "$RUN/.hard.XXXXXX") || exit 1
     trap 'rm -rf "$tmp"' 0
-    fingerprint "$d" "$seq" > "$tmp/identity" || exit 1
-    # Without a serial or filesystem/partition UUID there is no useful
-    # identity check after reconnect; do not enter hard sleep.
-    grep -Eq '^(serial=.+|ID_(FS_UUID|PART_ENTRY_UUID)=.+)' "$tmp/identity" || { fail 'No stable disk identifier'; exit 1; }
     printf '%s\n' "$p" > "$tmp/port" && printf '%s\n' "$peer" > "$tmp/peer" && printf '%s\n' "$d" > "$tmp/name" || exit 1
     deactivate_disk "$d" "$seq" || exit 1
     : > "$RUN/disabled/$d.$seq" || exit 1
@@ -440,21 +416,28 @@ hard_state() (
     valid_port "$p" && { [ -z "$peer" ] || valid_port "$peer"; } || { echo unavailable; exit; }
     if [ "$(cat "$p/disable")" = 1 ] && [ ! -e "$p/device" ] && { [ -z "$peer" ] || { [ "$(cat "$peer/disable")" = 1 ] && [ ! -e "$peer/device" ]; }; }; then echo hard-sleep; else echo recovery-required; fi
 )
+# Restore the current port pair, never the identity of the former disk.
+open_ports() (
+    p=$1; peer=$2
+    valid_port "$p" && [ "$(peer_port "$p")" = "$peer" ] || {
+        fail "USB topology changed: $p"
+        exit 1
+    }
+    h=${p%/*}; h=${h%/*}
+    if [ -n "$peer" ] && awk '($1+0)>=5000 {ok=1} END{exit !ok}' "$h/speed" 2>/dev/null; then
+        port_set "$p" 0 && port_set "$peer" 0 || exit 2
+    else
+        if [ -n "$peer" ]; then port_set "$peer" 0 || exit 2; fi
+        port_set "$p" 0 || exit 2
+    fi
+)
 hard_reconnect() (
     r=$1
     p=$(cat "$r/port") && peer=$(cat "$r/peer") || exit 1
-    valid_port "$p" && [ "$(peer_port "$p")" = "$peer" ] || { fail 'USB topology changed; inspect reserved ports'; exit 1; }
-    # Enable the SuperSpeed side first if known, to avoid USB2 fallback.
-    h=${p%/*}; h=${h%/*}
-    if [ -n "$peer" ] && awk '($1+0)>=5000 {ok=1} END{exit !ok}' "$h/speed" 2>/dev/null; then
-        port_set "$p" 0 && port_set "$peer" 0 || exit 1
-    else
-        if [ -n "$peer" ]; then port_set "$peer" 0 || exit 1; fi
-        port_set "$p" 0 || exit 1
-    fi
+    open_ports "$p" "$peer" || { fail "Cannot restore reserved ports: $p"; exit 2; }
     i=0
     while [ "$i" -lt "$wake_timeout" ]; do
-        snapshot=$(disks "$controller") || exit 1
+        snapshot=$(disks "$controller") || exit 3
         candidate= count=0
         while read -r d seq pci; do
             [ -n "$d" ] || continue
@@ -466,32 +449,73 @@ $snapshot
 END
         if [ "$count" = 1 ]; then
             set -- $candidate
-            if fp=$(fingerprint "$1" "$2") && [ "$fp" = "$(cat "$r/identity")" ]; then
-                : > "$RUN/disabled/$1.$2" || exit 1
-                rm -rf "$r" || exit 1
-                printf '%s %s %s\n' "$1" "$2" "$1"; exit 0
-            fi
+            run udevadm settle --timeout=20 || { fail "Enumeration incomplete: $p"; exit 4; }
+            verify "$1" "$2" "$1" || exit 5
+            q=$(port_for_disk "$1") || exit 5
+            [ "$q" = "$p" ] || [ "$q" = "$peer" ] || exit 5
+            rm -rf -- "$r" || exit 6
+            printf '%s %s %s\n' "$1" "$2" "$1"
+            exit 0
         fi
         sleep 1; i=$((i+1))
     done
-    fail 'USB reconnect timed out or disk identity differs; reservation retained, no mount performed'
+    # An empty enabled port is available for future ordinary hotplug.
+    if [ ! -e "$p/device" ] && { [ -z "$peer" ] || [ ! -e "$peer/device" ]; }; then
+        rm -rf -- "$r" || exit 6
+        log "USB port enabled, no disk detected: $p"
+        exit 0
+    fi
+    fail "USB reconnect timed out or ambiguous: $p; reservation retained"
+    exit 7
 )
-# Explicit recovery only. Release a reservation without accepting a disk
-# identity, mounting, unmounting or issuing ATA commands. Keep the reservation
-# on any failure, including a partial port-on operation.
+# Explicit port recovery without waiting for or mounting a disk.
 release_port() (
     r=$(hard_lookup "$1") || { fail "No unambiguous USB reservation: $1"; exit 1; }
     p=$(cat "$r/port") && peer=$(cat "$r/peer") || exit 1
-    valid_port "$p" && actual_peer=$(peer_port "$p") && [ "$actual_peer" = "$peer" ] || { fail 'USB topology changed; inspect reserved ports'; exit 1; }
-    h=${p%/*}; h=${h%/*}
-    if [ -n "$peer" ] && awk '($1+0)>=5000 {ok=1} END{exit !ok}' "$h/speed" 2>/dev/null; then
-        port_set "$p" 0 && port_set "$peer" 0 || exit 1
-    else
-        if [ -n "$peer" ]; then port_set "$peer" 0 || exit 1; fi
-        port_set "$p" 0 || exit 1
-    fi
-    rm -rf -- "$r" || exit 1
+    open_ports "$p" "$peer" || exit 2
+    rm -rf -- "$r" || exit 3
     log "Released $1; no mount performed"
+)
+# At startup (or explicit wake-all), restore the live external-hub topology.
+# Do not replay saved sysfs paths: PCI reset can change USB bus numbers.
+restore_ports() (
+    pci=$(readlink -e "$SYS/bus/pci/devices/$controller") || exit 1
+    [ -d "$SYS/bus/usb/devices" ] || { fail 'USB topology unavailable'; exit 2; }
+    run udevadm settle --timeout=20 || { fail 'USB enumeration incomplete'; exit 3; }
+    i=0
+    while [ "$i" -lt 7 ]; do
+        changed=no
+        for u in "$SYS/bus/usb/devices/"*; do
+            [ -e "$u" ] || continue
+            h=$(readlink -e "$u") || continue
+            case $h in "$pci"/usb*/*) :;; *) continue;; esac
+            [ "$(cat "$h/bDeviceClass" 2>/dev/null)" = 09 ] || continue
+            name=${h##*/}
+            for p in "$h/$name:1.0/$name"-port*; do
+                [ -d "$p" ] || continue
+                [ "$(cat "$p/disable" 2>/dev/null)" = 1 ] || continue
+                peer=$(peer_port "$p") && open_ports "$p" "$peer" || {
+                    fail "Startup port recovery failed: $p"
+                    exit 4
+                }
+                log "Restored USB port: $p"
+                changed=yes
+            done
+        done
+        if [ "$changed" = no ]; then
+            # The live topology is enabled; old reservations are no longer policy.
+            for r in "$RUN/hard/"*; do
+                [ -d "$r" ] || continue
+                rm -rf -- "$r" || exit 5
+            done
+            exit 0
+        fi
+        sleep 1
+        run udevadm settle --timeout=20 || { fail 'USB recovery enumeration incomplete'; exit 6; }
+        i=$((i+1))
+    done
+    fail 'USB recovery did not converge'
+    exit 7
 )
 # Only discard runtime records proven unused. Never remove a mount directory,
 # a live disabled flag, a reservation or a systemd drop-in.
@@ -527,7 +551,6 @@ report_hard() (
     for r in "$RUN/hard/"*; do
         [ -d "$r" ] || continue
         printf 'usb:%s (%s; last /dev/%s) %s\n' "${r##*/}" "$controller" "$(cat "$r/name")" "$(hard_state "$r")"
-        sed -n '/^serial=/s/^/  /p; /^ID_FS_UUID=/s/^/  /p' "$r/identity"
     done
 )
 
@@ -642,22 +665,25 @@ END
     exit "$rc"
 )
 procedure_wake_all() (
-    rc=0
-    for r in "$RUN/hard/"*; do
-        [ -d "$r" ] || continue
-        hard_reconnect "$r" >/dev/null || rc=1
-    done
-    procedure_disks wake-all || rc=1
-    exit "$rc"
+    restore_ports || exit 1
+    procedure_disks wake-all
 )
 # Controller-wide disconnect requires a dedicated, quiescent controller.
 # Directly attached storage and non-storage interfaces are not NAS-managed.
 controller_quiescent() (
     pci=$(readlink -e "$SYS/bus/pci/devices/$controller") || exit 1
     [ -r "$MI" ] && [ -r "$SWAPS" ] && awk 'END{if(NR==0) exit 1}' "$MI" && awk 'END{if(NR==0) exit 1}' "$SWAPS" || { fail 'Cannot inspect mounts or swap'; exit 2; }
-    for r in "$RUN/hard/"*; do
-        [ ! -d "$r" ] || { fail 'Controller transition refused with hard-sleep reservations; use wake or release first'; exit 3; }
-    done
+    # Already disconnected hard-sleep disks need no wake before isolation.
+    # Bringing a controller up must not depend on old USB bus numbering.
+    if [ "${1:-disable}" = disable ]; then
+        for r in "$RUN/hard/"*; do
+            [ -d "$r" ] || continue
+            [ "$(hard_state "$r")" = hard-sleep ] || {
+                fail "Incomplete hard sleep: ${r##*/}"
+                exit 3
+            }
+        done
+    fi
     for r in "$RUN/mounts/"*; do
         [ -f "$r" ] || continue
         if occupied "$ROOT/${r##*/}"; then fail "Residual mount: $ROOT/${r##*/}"; exit 4; fi
@@ -712,7 +738,8 @@ root_transition() (
     changed=no
     for p in $ports; do [ "$(cat "$p/disable")" = "$1" ] || changed=yes; done
     [ "$changed" = yes ] || exit 0
-    controller_quiescent || exit 4
+    if [ "$1" = 1 ]; then controller_quiescent disable || exit 4
+    else controller_quiescent enable || exit 4; fi
     # SuperSpeed first, then the remaining root ports (both directions).
     for speed in fast slow; do
         for p in $ports; do
@@ -735,7 +762,8 @@ pci_transition() (
     else
         [ "$1" != unbind ] || exit 0
     fi
-    controller_quiescent || exit 5
+    if [ "$1" = unbind ]; then controller_quiescent disable || exit 5
+    else controller_quiescent enable || exit 5; fi
     run sh -c 'printf "%s\n" "$2" > "$1"' sh "$driver/$1" "$controller" || { fail "PCI $1 failed: $controller"; exit 6; }
     case $1 in
         bind) [ "$(readlink -e "$pci/driver")" = "$expected" ];;
@@ -837,7 +865,10 @@ main() {
         list|status) if [ "$action" = status ]; then printf 'Service: %s\n' "$(systemctl show -p ActiveState --value nas-usb.service)"; fi; report "$action"; return;;
         _start)
             procedures_run "$on_start" || return 1
-            rm -f "$RUN/disabled/"*; sleep "$startup_wait"; scan || log 'Startup completed with errors'; return 0;;
+            sleep "$startup_wait"
+            restore_ports || return 1
+            rm -f "$RUN/disabled/"*
+            scan || log 'Startup completed with errors'; return 0;;
         _stop)
             # Preserve the original per-disk best-effort shutdown by default.
             if [ "$on_stop" = standby-all ]; then stop_all; return; fi
@@ -857,7 +888,10 @@ main() {
             if r=$(hard_lookup "$target"); then
                 case $action in
                     power) printf '%s: %s; ATA state unknown\n' "$target" "$(hard_state "$r")"; return;;
-                    enable|wake) selected=$(hard_reconnect "$r") || return 1;;
+                    enable|wake)
+                        selected=$(hard_reconnect "$r") || return 1
+                        [ -n "$selected" ] || return 0
+                        action=enable;;
                     *) fail 'Use enable or wake for reserved USB ports'; return 1;;
                 esac
             else

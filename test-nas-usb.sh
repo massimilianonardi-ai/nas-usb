@@ -151,6 +151,9 @@ hard_fixture() {
     mkdir -p "$SYS/class/block" "$SYS/bus/pci/devices" "$RUN/mounts" "$RUN/disabled" "$RUN/hard" "$ROOT" "$p2" "$p3"
     chmod 755 "$ROOT"
     ln -s "$pci" "$SYS/bus/pci/devices/$controller"
+    mkdir -p "$SYS/bus/usb/devices"
+    ln -s "$h2" "$SYS/bus/usb/devices/1-1"
+    ln -s "$h3" "$SYS/bus/usb/devices/2-1"
     printf '0x0c0330\n' > "$pci/class"
     printf '09\n' > "$h2/bDeviceClass"; printf '09\n' > "$h3/bDeviceClass"
     printf '480\n' > "$h2/speed"; printf '5000\n' > "$h3/speed"
@@ -234,18 +237,18 @@ check 'hard sleep unmount then standby then disable both ports' enter_hard
 recover_changed_name() {
     enter_hard || return 1
     RECONNECT=yes
-    [ "$(hard_reconnect "$old_record")" = 'sdz 42 sdz' ] && [ -f "$RUN/disabled/sdz.42" ] && [ ! -d "$old_record" ] && [ ! -s "$MI" ]
+    [ "$(hard_reconnect "$old_record")" = 'sdz 42 sdz' ] && [ ! -f "$RUN/disabled/sdz.42" ] && [ ! -d "$old_record" ] && [ ! -s "$MI" ]
 }
 check 'reconnect polls and verifies changed name and diskseq' recover_changed_name
-recover_peer() { enter_hard || return 1; RECONNECT=superspeed; [ "$(hard_reconnect "$old_record")" = 'sdz 42 sdz' ] && [ -f "$RUN/disabled/sdz.42" ]; }
+recover_peer() { enter_hard || return 1; RECONNECT=superspeed; [ "$(hard_reconnect "$old_record")" = 'sdz 42 sdz' ] && [ ! -f "$RUN/disabled/sdz.42" ]; }
 check 'reconnect on companion port' recover_peer
-recover_timeout() { enter_hard || return 1; ! hard_reconnect "$old_record" && [ -d "$old_record" ] && [ "$(hard_state "$old_record")" = recovery-required ]; }
-check 'timeout retains reservation and does not mount' recover_timeout
+recover_timeout() { enter_hard || return 1; [ -z "$(hard_reconnect "$old_record")" ] && [ ! -d "$old_record" ] && [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 00 ]; }
+check 'empty port becomes available for later insertion' recover_timeout
 recover_mismatch() {
     enter_hard || return 1; RECONNECT=mismatch
-    ! hard_reconnect "$old_record" && [ -d "$old_record" ] && [ "$(hard_record_for_disk sdz)" = "$old_record" ] && [ ! -s "$MI" ]
+    [ "$(hard_reconnect "$old_record")" = 'sdz 42 sdz' ] && [ ! -d "$old_record" ] && [ ! -s "$MI" ]
 }
-check 'identity mismatch retains reservation' recover_mismatch
+check 'replacement disk accepted as new enumeration' recover_mismatch
 partial_disable() {
     hard_fixture; FAIL_PORT=$p2:1
     ! hard_disable sda 41 && [ -d "$old_record" ] && [ "$(hard_state "$old_record")" = recovery-required ] && [ "$(hard_record_for_disk sda)" = "$old_record" ]
@@ -254,7 +257,7 @@ check 'partial disable retains recovery record' partial_disable
 recover_partial() { partial_disable || return 1; FAIL_PORT=; [ "$(hard_reconnect "$old_record")" = 'sda 41 sda' ] && [ ! -e "$old_record" ]; }
 check 'partial disable recoverable by explicit enable or wake' recover_partial
 scan_reservation() {
-    recover_mismatch || return 1
+    partial_disable || return 1
     activate_disk() { echo "activated $1" >> "$T/hcase/commands"; }
     scan && ! grep -q '^activated' "$T/hcase/commands"
 }
@@ -266,11 +269,11 @@ stop_hard() {
 }
 check 'shutdown leaves disconnected disk alone' stop_hard
 stop_reserved() {
-    recover_mismatch || return 1
+    partial_disable || return 1
     : > "$T/hcase/commands"
     ! stop_all && [ ! -s "$T/hcase/commands" ]
 }
-check 'shutdown does not touch unverified replacement' stop_reserved
+check 'shutdown refuses incomplete hard sleep with connected disk' stop_reserved
 power_stopped() {
     hard_fixture
     # main() uses fixture paths and mocks; no root or running systemd needed.
@@ -322,11 +325,13 @@ status_stopped() {
 }
 check 'status displays inactive service' status_stopped
 wake_cli() {
-    enter_hard || return 1; RECONNECT=yes
+    enter_hard || return 1; RECONNECT=mismatch
     id() { echo 0; }; config() { :; }; stat() { echo 0:755; }; systemctl() { return 0; }
-    main wake usb:1-1.2 && grep -q '^hdparm --read-sector 0 /dev/sdz$' "$T/hcase/commands" && [ -f "$RUN/disabled/sdz.42" ] && [ ! -s "$MI" ]
+    activate_disk() { printf '%s %s\n' "$1" "$2" > "$T/hcase/activated"; }
+    main wake usb:1-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] &&
+    [ ! -f "$RUN/disabled/sdz.42" ] && [ ! -d "$old_record" ]
 }
-check 'wake reconnects without mounting and keeps soft disable' wake_cli
+check 'hard wake activates replacement disk without separate enable' wake_cli
 enable_cli() {
     enter_hard || return 1; RECONNECT=yes
     id() { echo 0; }; config() { :; }; stat() { echo 0:755; }; systemctl() { return 0; }
@@ -347,8 +352,8 @@ connected_usb() {
 check 'connected USB target and reciprocal peer resolve to same disk' connected_usb
 usb_after_wake() {
     enter_hard || return 1; cli_fixture; RECONNECT=yes
-    main wake usb:1-1.2 && [ -f "$RUN/disabled/sdz.42" ] && [ ! -s "$MI" ] &&
-    main enable usb:1-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] && [ ! -f "$RUN/disabled/sdz.42" ]
+    main wake usb:1-1.2 && [ ! -f "$RUN/disabled/sdz.42" ] &&
+    [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] && main enable usb:1-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] && [ ! -f "$RUN/disabled/sdz.42" ]
 }
 check 'same USB target works for wake then enable' usb_after_wake
 usb_peer_after_wake() {
@@ -359,15 +364,14 @@ usb_peer_after_wake() {
 check 'original USB target still works after peer reconnection' usb_peer_after_wake
 hard_peer_target() {
     enter_hard || return 1; cli_fixture; RECONNECT=yes
-    [ "$(hard_lookup usb:2-1.2)" = "$old_record" ] && main wake usb:2-1.2 && [ -f "$RUN/disabled/sdz.42" ]
+    [ "$(hard_lookup usb:2-1.2)" = "$old_record" ] && main wake usb:2-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ]
 }
 check 'hard-sleep target accepts peer alias' hard_peer_target
 wake_error() {
-    enter_hard || return 1; cli_fixture; RECONNECT=yes; FAIL_WAKE=yes
-    ! main wake usb:1-1.2 && [ -f "$RUN/disabled/sdz.42" ] && [ ! -s "$MI" ] &&
-    [ ! -e "$T/hcase/activated" ] && main enable usb:1-1.2 && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ]
+    hard_fixture; cli_fixture; FAIL_WAKE=yes
+    ! main wake /dev/sda && [ ! -e "$T/hcase/activated" ]
 }
-check 'failed read returns error and leaves connected disk disabled' wake_error
+check 'ordinary ATA wake failure remains an error' wake_error
 unknown_usb() {
     hard_fixture; cli_fixture
     ! main wake usb:1-1.99 && ! main mount usb:1-1.2 && [ ! -s "$T/hcase/commands" ]
@@ -380,11 +384,12 @@ ambiguous_usb() {
 }
 check 'ambiguous physical port target rejected without I/O' ambiguous_usb
 reserved_usb() {
-    recover_mismatch || return 1; cli_fixture
-    ! main enable /dev/sdz && ! main enable usb:2-1.2 && [ ! -e "$T/hcase/activated" ]
+    partial_disable || return 1; cli_fixture; FAIL_PORT=
+    ! main enable /dev/sda && [ ! -e "$T/hcase/activated" ] &&
+    main enable usb:2-1.2 && [ "$(cat "$T/hcase/activated")" = 'sda 41' ]
 }
-check 'peer alias does not bypass hard-sleep identity check' reserved_usb
-# 0.3.2: explicit recovery, not an alternative to identity-checked wake.
+check 'connected reservation requires explicit USB recovery' reserved_usb
+# Explicit port release, without direct disk activation.
 release_empty() {
     enter_hard || return 1; cli_fixture; : > "$T/hcase/commands"
     main release usb:1-1.2 && [ ! -e "$old_record" ] &&
@@ -393,11 +398,13 @@ release_empty() {
 }
 check 'release empty reserved port enables both sides without mounting or ATA I/O' release_empty
 release_replacement() {
-    recover_mismatch || return 1; cli_fixture; : > "$T/hcase/commands"
+    enter_hard || return 1; cli_fixture; RECONNECT=mismatch
+    open_ports "$p2" "$p3" && sleep 1 || return 1
+    : > "$T/hcase/commands"
     main release usb:2-1.2 && [ ! -e "$old_record" ] && [ ! -s "$T/hcase/commands" ] && [ ! -e "$T/hcase/activated" ] &&
     [ "$(resolve_usb usb:1-1.2)" = 'sdz 42 sdz' ] && main rescan && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ]
 }
-check 'release mismatch via peer allows subsequent explicit rescan' release_replacement
+check 'release replacement via peer allows subsequent explicit rescan' release_replacement
 release_failed_port() {
     enter_hard || return 1; cli_fixture; FAIL_PORT=$p2:0
     ! main release usb:1-1.2 && [ -d "$old_record" ] && [ "$(cat "$p3/disable")" = 0 ] && [ "$(cat "$p2/disable")" = 1 ] &&
@@ -472,8 +479,9 @@ policy_start_order() {
     pci_transition() { printf 'pci-%s\n' "$1" >> "$T/hcase/commands"; }
     procedure_wake_all() { echo wake-all >> "$T/hcase/commands"; }
     sleep() { echo startup-wait >> "$T/hcase/commands"; }
+    restore_ports() { echo restore-ports >> "$T/hcase/commands"; }
     scan() { echo scan >> "$T/hcase/commands"; }
-    main _start && [ "$(cat "$T/hcase/commands")" = "$(printf 'pci-bind\nwake-all\nstartup-wait\nscan')" ]
+    main _start && [ "$(cat "$T/hcase/commands")" = "$(printf 'pci-bind\nwake-all\nstartup-wait\nrestore-ports\nscan')" ]
 }
 check 'start procedures precede existing discovery and startup wait' policy_start_order
 policy_start_fail() {
@@ -519,10 +527,10 @@ policy_disk_cycle() {
     policy_fixture
     main procedure hard-sleep-all && [ "$(hard_state "$old_record")" = hard-sleep ] || return 1
     RECONNECT=yes
-    main procedure wake-all && [ ! -e "$old_record" ] && [ -f "$RUN/disabled/sdz.42" ] &&
+    main procedure wake-all && [ ! -e "$old_record" ] && [ ! -f "$RUN/disabled/sdz.42" ] &&
     grep -q '^hdparm --read-sector 0 /dev/sdz$' "$T/hcase/commands" && [ ! -e "$T/hcase/activated" ]
 }
-check 'bulk hard sleep and wake use identity-checked per-disk routines' policy_disk_cycle
+check 'bulk wake restores ports and wakes newly enumerated disks' policy_disk_cycle
 policy_direct_standby_busy() {
     policy_fixture
     ! main procedure standby-all && [ ! -s "$T/hcase/commands" ]
@@ -715,6 +723,69 @@ hotplug_bad_instance() {
     ! main _hotplug sda1 && ! main _hotplug 'sda1-41;bad' && [ ! -s "$T/hcase/commands" ]
 }
 check 'malformed hotplug instance rejected' hotplug_bad_instance
+# Startup uses live topology, not a saved device fingerprint or USB bus number.
+startup_restore()
+{
+    enter_hard || return 1
+    cli_fixture; on_start=none startup_wait=0 RECONNECT=mismatch
+    main _start && [ ! -d "$old_record" ] &&
+    [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] &&
+    [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 00 ]
+}
+check 'startup restores hard-sleep port and activates replacement' startup_restore
+startup_orphan()
+{
+    enter_hard || return 1
+    rm -rf -- "$old_record"
+    cli_fixture; on_start=none startup_wait=0 RECONNECT=yes
+    main _start && [ "$(cat "$T/hcase/activated")" = 'sdz 42' ] &&
+    [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 00 ]
+}
+check 'startup recovers disabled ports without saved reservation' startup_orphan
+startup_stale()
+{
+    hard_fixture; cli_fixture; on_start=none startup_wait=0
+    mkdir -p "$old_record"
+    printf '%s\n' "$SYS/old-port" > "$old_record/port"
+    : > "$old_record/peer"
+    main _start && [ ! -e "$old_record" ] &&
+    [ "$(cat "$T/hcase/activated")" = 'sda 41' ]
+}
+check 'startup discards stale topology record using live topology' startup_stale
+startup_other_controller()
+{
+    enter_hard || return 1
+    other=$SYS/devices/pci0000:00/0000:00:06.0/usb8/8-1
+    op=$other/8-1:1.0/8-1-port2
+    mkdir -p "$op"; echo 09 > "$other/bDeviceClass"; echo 1 > "$op/disable"
+    ln -s "$other" "$SYS/bus/usb/devices/8-1"
+    restore_ports && [ "$(cat "$op/disable")" = 1 ] &&
+    [ "$(cat "$p2/disable")$(cat "$p3/disable")" = 00 ]
+}
+check 'startup port recovery leaves other PCI controller untouched' startup_other_controller
+startup_failed_port()
+{
+    enter_hard || return 1
+    cli_fixture; on_start=none startup_wait=0 FAIL_PORT=$p2:0
+    ! main _start && [ -d "$old_record" ] && [ ! -e "$T/hcase/activated" ]
+}
+check 'failed port restoration prevents startup scan' startup_failed_port
+sleeping_controller()
+{
+    enter_hard || return 1
+    printf '1 0 0:1 / / rw - rootfs rootfs rw\n' > "$MI"
+    controller_quiescent disable && [ -d "$old_record" ]
+}
+check 'already sleeping disk does not prevent controller isolation' sleeping_controller
+hard_no_fingerprint()
+{
+    hard_fixture
+    u=$(usb_device sda)
+    rm -f "$u/serial"
+    udevadm() { return 0; }
+    hard_disable sda 41 && [ -d "$old_record" ] && [ ! -e "$old_record/identity" ]
+}
+check 'hard sleep needs no cached fingerprint or serial' hard_no_fingerprint
 # Real directory operations; simulated mount I/O and disk identity.
 cleanup_fixture()
 {
