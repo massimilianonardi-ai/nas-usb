@@ -1,0 +1,98 @@
+name: NAS-USB users candidate validation
+on:
+  push:
+    branches: [validation/users-0.5.7-run]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        run: |
+          git clone https://github.com/massimilianonardi-ai/nas-usb.git candidate
+          git -C candidate fetch origin validation/users-0.5.7
+          git -C candidate checkout --detach 705e111a29fe71b0b4aa95a83b5cc8ed7fc1e3ff
+          git -C candidate rev-parse HEAD
+      - name: Syntax and regression suite
+        working-directory: candidate
+        run: |
+          sh -n nas-usb
+          sh -n install.sh
+          sh -n test-nas-usb.sh
+          dash test-nas-usb.sh
+      - name: Install native diagnostic tool
+        run: |
+          if ! command -v lsfd; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends util-linux-extra
+          fi
+          lsfd --version
+      - name: Real descriptor and namespace inspection
+        working-directory: candidate
+        run: |
+          sudo sh -eu <<'EOF'
+          work=$(mktemp -d)
+          dev=
+          holder=
+          cleanup()
+          {
+              if [ -n "$holder" ]; then kill "$holder" 2>/dev/null || :; wait "$holder" 2>/dev/null || :; fi
+              if mountpoint -q "$work/mnt"; then umount -- "$work/mnt"; fi
+              if [ -n "$dev" ]; then losetup -d "$dev"; fi
+              rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          trap 'exit 1' HUP INT TERM
+          truncate -s 64M "$work/disk.img"
+          dev=$(losetup --find --show "$work/disk.img")
+          mkfs.ext4 -q -F "$dev"
+          mkdir "$work/mnt"
+          mount -t ext4 "$dev" "$work/mnt"
+          printf '%s\n' test > "$work/mnt/sample"
+          # The held file, cwd and raw device are accessed from a distinct
+          # mount namespace, whose mount path is deliberately different.
+          mkdir "$work/other"
+          unshare --mount --propagation private sh -eu -c '
+              mount --bind "$1" "$2"
+              cd "$2"
+              exec 8<sample
+              exec 7<"$3"
+              printf "%s\n" "$$" > "$4"
+              exec sleep 120
+          ' sh "$work/mnt" "$work/other" "$dev" "$work/ready" &
+          holder=$!
+          i=0
+          while [ ! -s "$work/ready" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+          [ -s "$work/ready" ]
+          pid=$(cat "$work/ready")
+          [ "$pid" = "$holder" ]
+          [ "$(readlink "/proc/$pid/ns/mnt")" != "$(readlink /proc/self/ns/mnt)" ]
+          node=${dev##*/}
+          mm=$(cat "/sys/class/block/$node/dev")
+          timeout 45 lsfd --raw --noheadings --notruncate \
+              --output MAJ:MIN,PID,UID,COMMAND,ASSOC,MODE,NAME \
+              --filter "MAJ:MIN == \"$mm\"" > "$work/refs"
+          cat "$work/refs"
+          awk -v mm="$mm" -v pid="$pid" -v target="$work/other" -v dev="$dev" '
+              $1==mm && $2==pid && $5=="cwd" && index($0,target) {cwd=1}
+              $1==mm && $2==pid && $5=="8" && index($0,target "/sample") {fd=1}
+              $1==mm && $2==pid && $5=="7" && index($0,dev) {raw=1}
+              END {exit !(cwd && fd && raw)}
+          ' "$work/refs"
+          # Exercise the actual reporting path with real native lsfd and
+          # mountinfo. Only selection/scope is replaced to use the disposable
+          # loop device rather than the operator's physical USB disk.
+          sed '$d' nas-usb > "$work/functions.sh"
+          . "$work/functions.sh"
+          users_nodes() { printf '%s 1 %s %s\n' "$node" "$node" "$mm"; }
+          verify() { :; }
+          report_users > "$work/report"
+          cat "$work/report"
+          grep -F "host mount: $work/mnt" "$work/report"
+          grep -F "PID $pid " "$work/report"
+          grep -F "$work/other/sample" "$work/report"
+          grep -F "cgroup:" "$work/report"
+          echo 'PASS native file descriptor, cwd, raw block device and cgroup in private mount namespace'
+          EOF
