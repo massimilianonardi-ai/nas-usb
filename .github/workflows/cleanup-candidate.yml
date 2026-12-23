@@ -1,0 +1,24 @@
+name: NAS-USB cleanup candidate validation
+on:
+  push:
+    branches: [validation/cleanup-empty-0.5.5-run]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        run: |
+          git clone https://github.com/massimilianonardi-ai/nas-usb.git candidate
+          git -C candidate fetch origin validation/cleanup-empty-0.5.5
+          git -C candidate checkout --detach 7a923b68a2b3c3392bb909732cd9ca30c1305d93
+          git -C candidate rev-parse HEAD
+      - name: Syntax and regression suite
+        working-directory: candidate
+        run: |
+          sh -n nas-usb
+          sh -n install.sh
+          sh -n test-nas-usb.sh
+          dash test-nas-usb.sh
