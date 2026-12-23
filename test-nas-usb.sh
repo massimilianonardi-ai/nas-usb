@@ -7,6 +7,9 @@ trap 'rm -rf "$T"' 0
 trap 'exit 1' 1 2 3 15
 sed '$d' nas-usb > "$T/functions.sh"
 . "$T/functions.sh"
+# Existing storage tests mock device I/O; no real host process scan.
+# Dedicated isbusy tests supply the native scan boundary explicitly.
+busy_scan() { return 127; }
 SYS=$T/sys RUN=$T/run ROOT=$T/nas MI=$T/mountinfo SWAPS=$T/swaps
 controller=0000:00:05.0 gid=123 standby_minutes=30
 mkdir -p "$SYS/class/block" "$RUN/disabled" "$ROOT"
@@ -1258,86 +1261,163 @@ lock_wait()
 }
 check 'ordinary command waits for a real transient flock holder' lock_wait
 
-users_fixture()
+isbusy_fixture()
 {
     hard_fixture
     cli_fixture
     # Native lsfd is the only substituted diagnostic backend here.
     lsfd() { :; }
+    busy_scan() { run lsfd "$@"; }
     run()
     {
         printf '%s\n' "$*" >> "$T/hcase/commands"
         [ "$1" = lsfd ] || return 1
         [ "${FAIL_LSFD:-no}" != yes ] || return 9
-        if [ "${USERS_EMPTY:-no}" != yes ]; then
+        if [ "${ISBUSY_EMPTY:-no}" != yes ]; then
             case $* in *'MAJ:MIN == "8:0"'*) printf '8:0 100 0 tool 7 r-- /dev/sda\n';; esac
             case $* in *'MAJ:MIN == "8:1"'*) printf '8:1 101 1000 reader cwd --- /srv/nas/film\n8:1 101 1000 reader 8 r-- /srv/nas/film/a file\n';; esac
         fi
-        if [ "${USERS_STALE:-no}" = yes ]; then
+        if [ "${ISBUSY_STALE:-no}" = yes ]; then
             printf '42\n' > "$SYS/class/block/sda/diskseq"
         fi
     }
 }
-users_all()
+isbusy_all()
 {
-    users_fixture
+    isbusy_fixture
     mkdir "$SYS/class/block/sda1/holders/dm-0"
-    main users > "$T/users" &&
-    grep -q '^/dev/sda ' "$T/users" &&
-    grep -q '^/dev/sda1 ' "$T/users" &&
-    grep -q '100 0 tool 7 r-- /dev/sda' "$T/users" &&
-    grep -q '101 1000 reader cwd --- /srv/nas/film' "$T/users" &&
-    grep -q 'a file' "$T/users" &&
-    grep -q 'kernel holder: dm-0' "$T/users" &&
+    main isbusy > "$T/isbusy" &&
+    grep -q '^/dev/sda ' "$T/isbusy" &&
+    grep -q '^/dev/sda1 ' "$T/isbusy" &&
+    grep -q '100 0 tool 7 r-- /dev/sda' "$T/isbusy" &&
+    grep -q '101 1000 reader cwd --- /srv/nas/film' "$T/isbusy" &&
+    grep -q 'a file' "$T/isbusy" &&
+    grep -q 'kernel holder: dm-0' "$T/isbusy" &&
     [ "$(wc -l < "$T/hcase/commands")" = 1 ] &&
     grep -q '^lsfd ' "$T/hcase/commands"
 }
-check 'users groups raw device and filesystem references and holders with one scan' users_all
-users_select()
+check 'isbusy groups raw device and filesystem references and holders with one scan' isbusy_all
+isbusy_select()
 {
-    users_fixture
-    main users film > "$T/users" &&
-    grep -q '^/dev/sda1 ' "$T/users" &&
-    ! grep -q '^/dev/sda ' "$T/users" &&
-    main users /dev/sda1 > "$T/users" &&
-    grep -q '^/dev/sda1 ' "$T/users" &&
-    main users usb:2-1.2 > "$T/users" &&
-    grep -q '^/dev/sda ' "$T/users" &&
-    grep -q '^/dev/sda1 ' "$T/users"
+    isbusy_fixture
+    main isbusy film > "$T/isbusy" &&
+    grep -q '^/dev/sda1 ' "$T/isbusy" &&
+    ! grep -q '^/dev/sda ' "$T/isbusy" &&
+    main isbusy /dev/sda1 > "$T/isbusy" &&
+    grep -q '^/dev/sda1 ' "$T/isbusy" &&
+    main isbusy usb:2-1.2 > "$T/isbusy" &&
+    grep -q '^/dev/sda ' "$T/isbusy" &&
+    grep -q '^/dev/sda1 ' "$T/isbusy"
 }
-check 'users reuses volume selector and reciprocal USB disk selector' users_select
-users_empty()
+check 'isbusy reuses volume selector and reciprocal USB disk selector' isbusy_select
+isbusy_empty()
 {
-    users_fixture
-    USERS_EMPTY=yes
+    isbusy_fixture
+    ISBUSY_EMPTY=yes
     systemctl() { return 1; }
-    main users /dev/sda > "$T/users" &&
-    grep -q 'no process references detected' "$T/users" &&
-    grep -q 'not an unmount safety guarantee' "$T/users"
+    main isbusy /dev/sda > "$T/isbusy" &&
+    grep -q 'no process references detected' "$T/isbusy" &&
+    grep -q 'not an unmount safety guarantee' "$T/isbusy"
 }
-check 'users works with inactive service and reports empty snapshot without claiming safety' users_empty
-users_error()
+check 'isbusy works with inactive service and reports empty snapshot without claiming safety' isbusy_empty
+isbusy_error()
 {
-    users_fixture
+    isbusy_fixture
     FAIL_LSFD=yes
-    ! main users > "$T/users" &&
-    ! grep -q 'no process references detected' "$T/users"
+    ! main isbusy > "$T/isbusy" &&
+    ! grep -q 'no process references detected' "$T/isbusy"
 }
-check 'users backend failure is not reported as absence of references' users_error
-users_stale()
+check 'isbusy backend failure is not reported as absence of references' isbusy_error
+isbusy_stale()
 {
-    users_fixture
-    USERS_STALE=yes
-    ! main users > "$T/users" &&
-    ! grep -q '^/dev/sda ' "$T/users"
+    isbusy_fixture
+    ISBUSY_STALE=yes
+    ! main isbusy > "$T/isbusy" &&
+    ! grep -q '^/dev/sda ' "$T/isbusy"
 }
-check 'users rejects a changed disk generation after scan' users_stale
-users_unknown()
+check 'isbusy rejects a changed disk generation after scan' isbusy_stale
+isbusy_unknown()
 {
-    users_fixture
-    ! main users nonexistent && ! main users usb:1-1.99 &&
+    isbusy_fixture
+    ! main isbusy nonexistent && ! main isbusy usb:1-1.99 &&
     [ ! -s "$T/hcase/commands" ]
 }
-check 'users rejects unknown targets before process scan' users_unknown
+check 'isbusy rejects unknown targets before process scan' isbusy_unknown
+
+# Exercise automatic diagnosis through the actual public operations.
+auto_busy_fixture()
+{
+    cleanup_fixture
+    cli_fixture
+    lsfd() { :; }
+    busy_scan()
+    {
+        printf 'lsfd %s\n' "$*" >> "$T/hcase/commands"
+        [ "${FAIL_LSFD:-no}" != yes ] || return 9
+        printf '8:1 101 1000 reader cwd --- /srv/nas/film\n'
+    }
+}
+auto_busy_disable()
+{
+    auto_busy_fixture
+    FAIL_UNMOUNT=yes
+    ! main disable film --hard > "$T/auto-out" 2> "$T/auto-err" &&
+    grep -q 'Usage diagnosis after failed unmount: /dev/sda1' "$T/auto-err" &&
+    grep -q '101 1000 reader cwd' "$T/auto-err" &&
+    [ ! -s "$T/auto-out" ] &&
+    [ "$(grep -c '^lsfd ' "$T/hcase/commands")" = 1 ] &&
+    [ "$(mounts sda1)" = "$ROOT/film" ] &&
+    [ "$(cat "$p2/disable")" = 0 ] && [ "$(cat "$p3/disable")" = 0 ] &&
+    [ ! -e "$RUN/disabled/sda.41" ] &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'failed hard disable automatically diagnoses the actual volume and preserves safety guards' auto_busy_disable
+auto_busy_stop()
+{
+    auto_busy_fixture
+    FAIL_UNMOUNT=yes
+    on_stop='cleanup-empty standby-all pci-unbind'
+    ! main _stop 2> "$T/auto-err" &&
+    grep -q '101 1000 reader cwd' "$T/auto-err" &&
+    [ "$(mounts sda1)" = "$ROOT/film" ] &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'failed stop reports usage without proceeding to energy procedures' auto_busy_stop
+auto_busy_standby()
+{
+    auto_busy_fixture
+    ! main standby /dev/sda 2> "$T/auto-err" &&
+    grep -q 'sda1 still mounted' "$T/auto-err" &&
+    grep -q '101 1000 reader cwd' "$T/auto-err" &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'standby guard reports mounted volume references' auto_busy_standby
+auto_busy_holder()
+{
+    auto_busy_fixture
+    clear_mounts
+    mkdir "$SYS/class/block/sda1/holders/dm-0"
+    ! main standby /dev/sda 2> "$T/auto-err" &&
+    grep -q 'kernel holder: dm-0' "$T/auto-err" &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'standby holder guard reports direct holder' auto_busy_holder
+auto_busy_failure()
+{
+    auto_busy_fixture
+    FAIL_UNMOUNT=yes FAIL_LSFD=yes
+    ! main unmount film 2> "$T/auto-err" &&
+    grep -q 'Usage diagnosis incomplete' "$T/auto-err" &&
+    [ "$(mounts sda1)" = "$ROOT/film" ] &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'diagnostic failure never converts failed unmount into success' auto_busy_failure
+auto_busy_success()
+{
+    auto_busy_fixture
+    main unmount film &&
+    nas_mounts_clear && ! grep -q '^lsfd ' "$T/hcase/commands"
+}
+check 'successful unmount does not invoke usage diagnosis' auto_busy_success
 printf '%s passed, %s failed\n' "$pass" "$fail_count"
 [ "$fail_count" = 0 ]

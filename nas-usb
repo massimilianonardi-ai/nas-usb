@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.5.7
+VERSION=0.5.8
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -197,11 +197,15 @@ mount_volume() (
     fi
     old=$(mounts "$3") || exit 1
     if [ -n "$old" ]; then
-        managed_mount "$1" "$2" "$3" "$old" || { fail "Foreign/multiple mounts: $3"; exit 1; }
+        managed_mount "$1" "$2" "$3" "$old" || {
+            fail "Foreign/multiple mounts: $3"
+            diagnose_busy "$1" "$2" "$3" 'mount conflict'
+            exit 1
+        }
         log "Already mounted: $old"; exit 0
     fi
-    unused_node "$3" || exit 1
-    if [ "$1" != "$3" ]; then unused_node "$1" || exit 1; fi
+    require_unused "$1" "$2" "$3" || exit 1
+    if [ "$1" != "$3" ]; then require_unused "$1" "$2" "$1" || exit 1; fi
     path=${5:-}; [ -n "$path" ] || path=$(choose_path "$1" "$2" "$3") || exit 1
     case $path in "$ROOT"/*) name=${path#"$ROOT"/};; *) exit 1;; esac
     case $name in ''|.|..|*/*|*[!A-Za-z0-9._-]*) exit 1;; esac
@@ -213,7 +217,9 @@ mount_volume() (
     o=$(options "$fs" "$4") || exit 1
     [ "$fs" != ntfs ] || fs=ntfs3
     if ! run mount -t "$fs" -o "$o" -- "/dev/$3" "$path"; then
-        fail "Mount failed: $3"; exit 1
+        fail "Mount failed: $3"
+        diagnose_busy "$1" "$2" "$3" 'failed mount'
+        exit 1
     fi
     [ "$(mounts "$3")" = "$path" ] && [ "$(mode "$path")" = "$4" ] || { fail "Mount verification failed: $path"; exit 1; }
     log "Mounted $3 $4 at $path"
@@ -222,12 +228,27 @@ unmount_volume() (
     verify "$1" "$2" "$3" || exit 1
     path=$(mounts "$3") || exit 1
     [ -n "$path" ] || exit 0
-    managed_mount "$1" "$2" "$3" "$path" || { fail "Foreign/multiple mounts: $3"; exit 1; }
+    managed_mount "$1" "$2" "$3" "$path" || {
+        fail "Foreign/multiple mounts: $3"
+        diagnose_busy "$1" "$2" "$3" 'unmount conflict'
+        exit 1
+    }
     # Reject nested/bind mounts; unmount performs filesystem flush.
-    [ "$(awk -v p="$path" '$5==p || index($5,p "/")==1 {n++} END{print n+0}' "$MI")" = 1 ] || { fail "Nested or stacked mount: $path"; exit 1; }
-    run umount -- "$path" || exit 1
+    [ "$(awk -v p="$path" '$5==p || index($5,p "/")==1 {n++} END{print n+0}' "$MI")" = 1 ] || {
+        fail "Nested or stacked mount: $path"
+        diagnose_busy "$1" "$2" "$3" 'nested or stacked mount'
+        exit 1
+    }
+    run umount -- "$path" || {
+        diagnose_busy "$1" "$2" "$3" 'failed unmount'
+        exit 1
+    }
     remaining=$(mounts "$3") || { fail "Cannot verify unmount: $3"; exit 2; }
-    [ -z "$remaining" ] && ! occupied "$path" || { fail "Still mounted: $3"; exit 1; }
+    [ -z "$remaining" ] && ! occupied "$path" || {
+        fail "Still mounted: $3"
+        diagnose_busy "$1" "$2" "$3" 'unmount verification'
+        exit 1
+    }
     log "Unmounted $path"
     # A mode change immediately reuses the same path.
     if [ "${4:-}" != keep-directory ]; then
@@ -243,7 +264,7 @@ unmount_volume() (
 standby_disk() (
     verify "$1" "$2" "$1" || exit 1
     ns=$(nodes "$1") || exit 1
-    for n in $ns; do verify "$1" "$2" "$n" && unused_node "$n" || exit 1; done
+    for n in $ns; do verify "$1" "$2" "$n" && require_unused "$1" "$2" "$n" || exit 1; done
     verify "$1" "$2" "$1" && run hdparm -y "/dev/$1" || exit 1
 )
 # Reuse one all-volume mount path. Only activation sets the ATA timer.
@@ -754,7 +775,7 @@ controller_quiescent() (
         [ "$(scope "$n")" = "$controller" ] || { fail "Non-managed block device on controller: $n"; exit 6; }
         if [ -f "$b/partition" ]; then d=${p%/*}; d=${d##*/}; else d=$n; fi
         printf '%s\n' "$d" | grep -Eq '^sd[a-z]+$' && [ "$(cat "$SYS/class/block/$d/device/type")" = 0 ] || { fail "Non-managed disk type: $d"; exit 10; }
-        seq=$(cat "$SYS/class/block/$d/diskseq") && number "$seq" && verify "$d" "$seq" "$n" && unused_node "$n" || exit 7
+        seq=$(cat "$SYS/class/block/$d/diskseq") && number "$seq" && verify "$d" "$seq" "$n" && require_unused "$d" "$seq" "$n" || exit 7
     done
     for u in "$SYS/bus/usb/devices/"*; do
         [ -e "$u" ] || continue
@@ -949,9 +970,12 @@ END
 )
 # Diagnostic selection: a disk/USB target includes all current block nodes;
 # a partition, filesystem identifier or live mount name selects one volume.
-users_nodes()
+busy_nodes()
 (
-    if [ "$#" = 0 ]; then
+    if [ "$#" = 3 ]; then
+        # Internal diagnostic: preserve the operation's verified generation.
+        selected="$1 $2 $3"
+    elif [ "$#" = 0 ]; then
         selected=$(disks "$controller") || exit 1
         selected=$(printf '%s\n' "$selected" | awk 'NF==3 {print $1,$2,$1}')
     else
@@ -982,15 +1006,15 @@ END
 # A diagnostic snapshot only. Do not equate an empty lsfd result with a
 # successful unmount: kernel references, races and inaccessible processes
 # may not be represented. Never signal processes or change storage state.
-report_users()
+report_busy()
 (
-    inventory=$(users_nodes "$@") || exit 1
+    inventory=$(busy_nodes "$@") || exit 1
     if [ -z "$inventory" ]; then
         printf '%s\n' 'No connected managed block devices'
         exit 0
     fi
     command -v lsfd >/dev/null 2>&1 ||
-        { fail 'users requires lsfd (Ubuntu package util-linux-extra)'; exit 2; }
+        { fail 'isbusy requires lsfd (Ubuntu package util-linux-extra)'; exit 2; }
     filter=
     while read -r d seq n mm; do
         if [ -n "$filter" ]; then filter="$filter || "; fi
@@ -999,7 +1023,7 @@ report_users()
 $inventory
 END
     # One native process scan for the complete selection, not one per disk.
-    refs=$(run lsfd --raw --noheadings --notruncate \
+    refs=$(busy_scan --raw --noheadings --notruncate \
         --output MAJ:MIN,PID,UID,COMMAND,ASSOC,MODE,NAME \
         --filter "$filter") ||
         { fail 'lsfd usage inspection failed or timed out'; exit 3; }
@@ -1054,12 +1078,33 @@ END
     fi
 )
 
-usage() { printf '%s\n' 'nas-usb start|stop|controllers|list|status|rescan' 'nas-usb enable|wake|power TARGET' 'nas-usb users [TARGET]' 'nas-usb disable DISK [--hard]' 'nas-usb standby DISK' 'nas-usb release usb:PORT|--stale' 'nas-usb procedure NAME' 'nas-usb mount|unmount VOLUME|usb:PORT' 'nas-usb remount TARGET ro|rw'; }
+# Only the native process scan is an optional dependency.
+busy_scan() { run lsfd "$@"; }
+
+# Run below the already acquired operation lock, never re-resolve by name.
+# The report is supplementary: it must not replace the original failure.
+diagnose_busy()
+{
+    log "Usage diagnosis after $4: /dev/$3 (diskseq=$2)"
+    report_busy "$1" "$2" "$3" >&2 ||
+        log "Usage diagnosis incomplete: /dev/$3"
+    return 0
+}
+
+require_unused()
+{
+    unused_node "$3" || {
+        diagnose_busy "$1" "$2" "$3" 'device-use check'
+        return 1
+    }
+}
+
+usage() { printf '%s\n' 'nas-usb start|stop|controllers|list|status|rescan' 'nas-usb enable|wake|power TARGET' 'nas-usb isbusy [TARGET]' 'nas-usb disable DISK [--hard]' 'nas-usb standby DISK' 'nas-usb release usb:PORT|--stale' 'nas-usb procedure NAME' 'nas-usb mount|unmount VOLUME|usb:PORT' 'nas-usb remount TARGET ro|rw'; }
 main() {
     action=${1:-}; [ "$#" -eq 0 ] || shift
     case $action in --version) echo "$VERSION"; return;; -h|--help) usage; return;; esac
     case $action in start|stop|controllers|list|status|rescan|_start|_stop) [ "$#" = 0 ] || return 2;;
-        users) [ "$#" = 0 ] || { [ "$#" = 1 ] && [ -n "$1" ]; } || return 2;;
+        isbusy) [ "$#" = 0 ] || { [ "$#" = 1 ] && [ -n "$1" ]; } || return 2;;
         _hotplug) [ "$#" = 1 ] && [ -n "$1" ] || return 2;;
         procedure) [ "$#" = 1 ] && procedure_known "$1" || return 2;;
         release) [ "$#" = 1 ] || return 2; case $1 in usb:*) :;; --stale) :;; *) return 2;; esac;;
@@ -1080,7 +1125,7 @@ main() {
     esac || { fail "Another operation in progress: $action"; return 1; }
     case $action in
         list|status) if [ "$action" = status ]; then printf 'Service: %s\n' "$(systemctl show -p ActiveState --value nas-usb.service)"; fi; report "$action"; return;;
-        users) report_users "$@"; return;;
+        isbusy) report_busy "$@"; return;;
         _start)
             procedures_run "$on_start" || return 1
             sleep "$startup_wait"

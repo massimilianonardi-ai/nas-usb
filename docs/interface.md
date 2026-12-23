@@ -1,4 +1,4 @@
-# NAS-USB — riferimento delle interfacce v0.5.7
+# NAS-USB — riferimento delle interfacce v0.5.8
 
 Stato: gestione da stato Linux corrente; collaudo reale da completare.
 Baseline fisicamente validata: v0.4.0, commit c0734202e3a150e557fac78877dc16a68d2465a7.
@@ -17,7 +17,7 @@ Sintassi generale: `nas-usb COMANDO [ARGOMENTI]`. Tutti i comandi operativi rich
 | `stop` | Wrapper di systemctl stop nas-usb.service. Smonta in modo ordinato e applica on_stop. Default: cleanup e standby per disco, best effort sugli altri. Non arresta la VM. |
 | `status` | Mostra ActiveState systemd, dischi, diskseq, indirizzi USB, modalità e percorsi di mount, disabilitazioni e stato corrente delle porte hard sleep/recovery. Con servizio inattivo mostra service-inactive per i dischi connessi. |
 | `list` | Inventario come status, senza riga ActiveState, con proprietà ID_FS_TYPE, ID_FS_LABEL e ID_FS_UUID in cache udev. Non è una scansione di nuove partizioni né un mount. |
-| `users [TARGET]` | Diagnosi dei riferimenti di processo tramite lsfd, PID host/UID/associazione/accesso/file, cgroup/namespace e holder sysfs. Senza target: tutti i dischi connessi gestiti; USB/disco: tutti i nodi; nome/UUID/partizione di volume: singolo nodo. Richiamabile anche a servizio fermo; lsfd è dipendenza opzionale solo per users. Istantanea, non garanzia di smontabilità. |
+| `isbusy [TARGET]` | Diagnosi dei riferimenti di processo tramite lsfd, PID host/UID/associazione/accesso/file, cgroup/namespace e holder sysfs. Senza target: tutti i dischi connessi gestiti; USB/disco: tutti i nodi; nome/UUID/partizione di volume: singolo nodo. Richiamabile anche a servizio fermo; lsfd è dipendenza opzionale solo per la diagnosi. Istantanea, non garanzia di smontabilità. |
 | `controllers` | Elenca nome kernel, diskseq e indirizzo PCI dei dischi dietro hub esterni, senza richiedere un controller già configurato. Non è un elenco generale dei controller PCI USB. |
 | `rescan` | Attende udev, scopre i dischi del controller configurato, monta RO i filesystem supportati non montati, applica il timer; esclude dischi soft-disabled e porte disabilitate o parziali. Può rimontare volumi smontati manualmente. Hotplug automatico su evento add dalla 0.5.0. |
 
@@ -83,7 +83,7 @@ Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collision
 
 | Comandi | Servizio attivo | Servizio fermo |
 |---|---|---|
-| start, stop, controllers, list, status, power, users, release, procedure | sì | sì |
+| start, stop, controllers, list, status, power, isbusy, release, procedure | sì | sì |
 | enable, disable, standby, wake, mount, unmount, remount, rescan | sì | no |
 | help, version | sì | sì |
 
@@ -193,6 +193,8 @@ L'operatore ha confermato il mantenimento dei nomi della 0.4.0. Le rinomine espl
 
 La suite Dash del commit di riferimento ha superato 89/89 casi su GitHub Actions Ubuntu 26.04 ([run 50643079119](https://github.com/massimilianonardi-ai/nas-usb/actions/runs/50643079119)): 68 precedenti + 21 lifecycle, sysfs/I/O simulati. La suite ha superato 89/89 anche sulla VM di riferimento, con hash dei sorgenti verificati. Il collaudo funzionale fisico del 20 dicembre 2026 ha confermato le procedure, le protezioni e lo shutdown/startup completo con politica PCI. Per esiti, configurazione effettiva e limiti delle osservazioni energetiche vedere [hardware-shutdown.md](hardware-shutdown.md). BusyBox non è un requisito.
 
-### Diagnosi `users`
+### Diagnosi `isbusy`
 
 Il comando riutilizza i resolver attuali e il lock ordinario, valida i numeri major:minor e la generazione prima e dopo una sola scansione lsfd (timeout del normale wrapper `run`). Il target USB senza dispositivo connesso viene rifiutato, non risvegliato. Non analizza direttamente dispositivi disconnessi né ricostruisce dipendenze transitive di device mapper; stampa gli holder diretti. Non invia segnali, non cambia flag, mount o stato energetico intenzionalmente. Il PID è del namespace host; cgroup e namespace sono riletti dopo l'istantanea e possono non essere più disponibili. Output destinato all'operatore, non API per ejection automatica. Esito zero significa che la diagnosi è terminata, non che il disco è libero. Errori di risoluzione, backend mancante/fallito, generazione mutata o mountinfo non disponibile danno errore nonzero; nessun risultato vuoto simulato. Possibili riferimenti non visibili o I/O indiretto durante l'ispezione: non usare durante il collaudo di inattività. Su Ubuntu `lsfd` è in `util-linux-extra`; non richiesto per gli altri comandi.
+
+Diagnostica automatica: dopo un fallimento nativo di mount/unmount, un conflitto di mount nello smontaggio, o un rifiuto del controllo di utilizzo (mount, holder, swap), riutilizza il report sul nodo e diskseq già selezionati, sotto il lock originale, con output su stderr/journal. Il fallimento nativo non implica necessariamente EBUSY. Non modifica l'esito originale né ripete l'operazione; lsfd mancante o fallito è segnalato e non aggira alcun controllo. Nessuna scansione aggiuntiva quando le operazioni riescono. `isbusy` non è un predicato booleano di sicurezza: zero indica diagnosi completata, anche in presenza di riferimenti.

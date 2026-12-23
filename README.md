@@ -1,4 +1,4 @@
-# NAS-USB 0.5.7 — implementazione POSIX shell
+# NAS-USB 0.5.8 — implementazione POSIX shell
 
 Sostituisce integralmente la versione Python 0.1.0. Il programma, l'installer e i test sono script `#!/bin/sh` con sintassi POSIX; nessuna dipendenza da Python, Bash, jq, librerie aggiuntive o interpreti applicativi. Gli strumenti Linux usati (systemd, udev, sysfs, util-linux, GNU coreutils, hdparm) sono volutamente specifici della piattaforma. Non è un software portabile su altri kernel.
 
@@ -173,7 +173,7 @@ Dopo `wake` il disco presente deve risultare montato RO, anche se sostituito. Ri
 
 ## Procedure di lifecycle
 
-Vedi anche [mappatura e prove hardware](docs/hardware-shutdown.md). La politica delle label, mount RO/RW, installer e unità systemd restano invariati; hard sleep e mount seguono la semantica descritta sopra. Non sono introdotti interpreti aggiuntivi. La sola diagnosi `users` richiede facoltativamente `lsfd` (pacchetto Ubuntu `util-linux-extra`); il normale lifecycle non ne dipende.
+Vedi anche [mappatura e prove hardware](docs/hardware-shutdown.md). La politica delle label, mount RO/RW, installer e unità systemd restano invariati; hard sleep e mount seguono la semantica descritta sopra. Non sono introdotti interpreti aggiuntivi. La diagnosi `isbusy` usa facoltativamente `lsfd` (pacchetto Ubuntu `util-linux-extra`); il normale lifecycle non ne dipende.
 
 Le configurazioni di lifecycle sono `on_start` e `on_stop`: sequenze non vuote di nomi di procedure separate da spazi, eseguite nell'ordine indicato. Sono dati, mai codice shell; nomi sconosciuti o espressioni vengono rifiutati prima di eseguire qualsiasi procedura. Default (anche nei file di configurazione precedenti):
 
@@ -234,4 +234,6 @@ Eseguire `sh -n nas-usb` e `dash test-nas-usb.sh` prima dell'installazione. Mant
 
 ## Diagnosi dei processi
 
-`sudo nas-usb users [TARGET]`: senza target esamina i dischi connessi gestiti; USB/disco include tutte le partizioni, un volume o nome di mount seleziona il singolo filesystem. Usa `lsfd` (se assente, installare facoltativamente `util-linux-extra`), con i numeri major:minor correnti e verifica della generazione. Mostra PID host, UID, processo, associazione, modo e file, contesto cgroup/namespace e holder sysfs, anche a servizio fermo. Nessun segnale, standby, wake, mount o smontaggio. È un'istantanea diagnostica incompleta per natura: namespace non accessibili, riferimenti kernel, filesystem con identificativi diversi e processi in evoluzione possono sfuggire. Un risultato vuoto non autorizza lo smontaggio; una scansione può causare accessi indiretti, quindi evitare durante le prove di standby. Nessuna integrazione specifica con i container.
+`sudo nas-usb isbusy [TARGET]`: senza target esamina i dischi connessi gestiti; USB/disco include tutte le partizioni, un volume o nome di mount seleziona il singolo filesystem. Usa `lsfd` (se assente, installare facoltativamente `util-linux-extra`), con i numeri major:minor correnti e verifica della generazione. Mostra PID host, UID, processo, associazione, modo e file, contesto cgroup/namespace e holder sysfs, anche a servizio fermo. Nessun segnale, standby, wake, mount o smontaggio. È un'istantanea diagnostica incompleta per natura: namespace non accessibili, riferimenti kernel, filesystem con identificativi diversi e processi in evoluzione possono sfuggire. Un risultato vuoto non autorizza lo smontaggio; una scansione può causare accessi indiretti, quindi evitare durante le prove di standby. Nessuna integrazione specifica con i container.
+
+La stessa diagnosi è richiamata automaticamente su stderr/journal quando fallisce un tentativo nativo di mount/unmount, quando un controllo dei mount impedisce lo smontaggio o quando un controllo di utilizzo del dispositivo (mount, holder, swap) blocca l'operazione. Non tutti i fallimenti nativi sono EBUSY: il report aiuta a individuarne la causa senza presumerla. Nessun nuovo lock, segnale, retry o cambio di stato; un errore della diagnosi non cambia il fallimento originale. Il codice di uscita di `isbusy` indica il completamento della diagnosi, non un predicato affidabile busy/free.
