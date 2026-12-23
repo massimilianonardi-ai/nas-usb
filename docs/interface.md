@@ -1,4 +1,4 @@
-# NAS-USB — riferimento delle interfacce v0.5.4
+# NAS-USB — riferimento delle interfacce v0.5.5
 
 Stato: gestione da stato Linux corrente; collaudo reale da completare.
 Baseline fisicamente validata: v0.4.0, commit c0734202e3a150e557fac78877dc16a68d2465a7.
@@ -48,7 +48,7 @@ Sintassi generale: `nas-usb COMANDO [ARGOMENTI]`. Tutti i comandi operativi rich
 | `remount VOLUME ro\|rw` | Smonta e rimonta con la modalità richiesta, sul medesimo percorso; se fallisce tenta il ripristino della modalità precedente. |
 | `remount DISK ro\|rw` | Applica la modalità a tutti i filesystem supportati del disco; verifica prima che tutti siano già montati entro il perimetro NAS-USB. Non è atomico tra volumi. |
 
-Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collisioni risolte con suffisso UUID/nome kernel. Nessuna modifica alla politica dei nomi. Il mount è gestito in base al dispositivo verificato e al mountinfo: un solo mount del filesystem supportato, dalla sua radice, direttamente sotto /srv/nas, senza sovrapposizioni, indipendentemente da chi lo ha eseguito. Unmount rifiuta anche mount annidati. Nessun registro di proprietà. Directory preparate mode 000. Dalla 0.5.2, dopo unmount riuscito (anche disable, hard sleep, stop), rmdir elimina il solo mountpoint vuoto del mount NAS-USB appena smontato, indipendentemente dal creatore della directory. Nessun registro separato; nessuna pulizia generale o ricorsiva. Se lo stato dei mount non è verificabile, non tenta la rimozione. Directory non vuote o non rimovibili restano; un errore di sola pulizia non blocca lo standby dopo unmount riuscito. Remount conserva il percorso anche durante il rollback. Supporto ext2/3/4, XFS, NTFS (ntfs3), exFAT, FAT. RO iniziale, ext3/4 noload e XFS norecovery; nessun fsck, formattazione, lazy/force unmount. Mount RO non è protezione hardware contro le scritture.
+Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collisioni risolte con suffisso UUID/nome kernel. Nessuna modifica alla politica dei nomi. Il mount è gestito in base al dispositivo verificato e al mountinfo: un solo mount del filesystem supportato, dalla sua radice, direttamente sotto /srv/nas, senza sovrapposizioni, indipendentemente da chi lo ha eseguito. Unmount rifiuta anche mount annidati. Nessun registro di proprietà. Directory preparate mode 000. Dalla 0.5.2, dopo unmount riuscito (anche disable, hard sleep, stop), rmdir elimina il solo mountpoint vuoto del mount NAS-USB appena smontato, indipendentemente dal creatore della directory. Nessun registro separato. Per la pulizia generale non ricorsiva delle directory vuote non montate usare la procedura opzionale `cleanup-empty`. Se lo stato dei mount non è verificabile, non tenta la rimozione. Directory non vuote o non rimovibili restano; un errore di sola pulizia non blocca lo standby dopo unmount riuscito. Remount conserva il percorso anche durante il rollback. Supporto ext2/3/4, XFS, NTFS (ntfs3), exFAT, FAT. RO iniziale, ext3/4 noload e XFS norecovery; nessun fsck, formattazione, lazy/force unmount. Mount RO non è protezione hardware contro le scritture.
 
 ### Recovery e manutenzione
 
@@ -61,7 +61,7 @@ Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collision
 
 | Comando | Comportamento |
 |---|---|
-| `procedure NAME` | Esegue esattamente una delle otto procedure della sezione 2, senza argomenti aggiuntivi, anche a servizio fermo. Non modifica lo stato systemd e non monta direttamente. |
+| `procedure NAME` | Esegue esattamente una delle nove procedure della sezione 2, senza argomenti aggiuntivi, anche a servizio fermo. Non modifica lo stato systemd e non monta direttamente. |
 | `-h`, `--help` | Mostra la sintassi CLI. |
 | `--version` | Stampa la versione. |
 
@@ -93,6 +93,7 @@ Start/stop delegano a systemctl; controllers non richiede config valida. Gli alt
 | Nome | Livello | Descrizione |
 |---|---|---|
 | none | nessuno | Nessuna operazione opzionale. Start e stop conservano discovery/mount e unmount. |
+| cleanup-empty | directory | Rimuove con rmdir le sole directory vuote immediatamente sotto /srv/nas, incluse nascoste, indipendentemente dal creatore. Nessuna ricorsione; conserva file, symlink, directory non vuote, mount e directory contenenti mount. Se root montato o mountinfo sconosciuto, salta la pulizia. Best effort: log delle rimozioni/ritenzioni, successo anche se directory conservate; non interrompe le successive procedure energetiche. |
 | standby-all | ATA | Esegue standby_disk su tutti i dischi gestiti e connessi, verificando identità e assenza di mount/swap/holder. Non smonta direttamente e non cambia i flag. Salta i dischi già disconnessi e rifiuta i dispositivi connessi su porte disabilitate o parziali. |
 | hard-sleep-all | disco/USB | Riutilizza hard_disable per ciascun disco gestito connesso: unmount, standby, flag disabled, disabilitazione porta foglia e peer, verifica scomparsa. Non disabilita porte foglia estranee ai dischi gestiti, né porte di cascata; il peer vuoto di ciascun disco viene invece disabilitato. |
 | wake-all | disco/USB + ATA | Recupera le porte disabilitate degli hub esterni dalla topologia corrente, poi esegue wake ATA sui dischi gestiti connessi. Non monta direttamente e non cancella i flag soft-disabled validi; nuovi eventi possono innescare automount. |
@@ -132,6 +133,7 @@ Strategie alternative:
 | Hard sleep per disco | wake-all | hard-sleep-all |
 | Isolamento root hub | usb-root-enable | standby-all usb-root-disable |
 | Isolamento PCI | pci-bind | standby-all pci-unbind |
+| Isolamento PCI con pulizia | cleanup-empty pci-bind | cleanup-empty standby-all pci-unbind |
 
 La seconda strategia continua a montare/smontare i dischi; non equivale a servizio NAS-USB totalmente disabilitato. Il timer automatico resta configurato separatamente.
 
@@ -182,7 +184,7 @@ NAS-USB conserva After=local-fs.target; i mount locali hanno normalmente Before=
 
 ## 4. Decisione di consolidamento
 
-L'operatore ha confermato il mantenimento dei nomi della 0.4.0. Le rinomine esplorate (power-status, cleanup, disks-*, pci_controller, startup_wait_seconds, mount_gid, usb_timeout_seconds) non sono approvate né implementate. Non sono alias o chiavi accettate. La 0.5.0 aggiunge l'automount su evento add approvato; la 0.5.2 rimuove il mountpoint vuoto appena smontato senza un registro separato delle directory. La 0.5.4 elimina i registri dei mount e delle porte hard sleep e i drop-in dinamici, mantenendo la disabilitazione logica e il lock. Release riabilita porte correnti e release --stale pulisce solo i flag obsoleti. Nessun nuovo comando pubblico o parametro.
+L'operatore ha confermato il mantenimento dei nomi della 0.4.0. Le rinomine esplorate (power-status, cleanup, disks-*, pci_controller, startup_wait_seconds, mount_gid, usb_timeout_seconds) non sono approvate né implementate. Non sono alias o chiavi accettate. La 0.5.0 aggiunge l'automount su evento add approvato; la 0.5.2 rimuove il mountpoint vuoto appena smontato senza un registro separato delle directory. La 0.5.4 elimina i registri dei mount e delle porte hard sleep e i drop-in dinamici, mantenendo la disabilitazione logica e il lock. Release riabilita porte correnti e release --stale pulisce solo i flag obsoleti. La 0.5.5 aggiunge `cleanup-empty` alle procedure di lifecycle, senza cambiare i default o gli identificatori dei comandi.
 
 ## 5. Riferimento di validazione
 

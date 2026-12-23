@@ -1,4 +1,4 @@
-# NAS-USB 0.5.4 — implementazione POSIX shell
+# NAS-USB 0.5.5 — implementazione POSIX shell
 
 Sostituisce integralmente la versione Python 0.1.0. Il programma, l'installer e i test sono script `#!/bin/sh` con sintassi POSIX; nessuna dipendenza da Python, Bash, jq, librerie aggiuntive o interpreti applicativi. Gli strumenti Linux usati (systemd, udev, sysfs, util-linux, GNU coreutils, hdparm) sono volutamente specifici della piattaforma. Non è un software portabile su altri kernel.
 
@@ -46,7 +46,7 @@ Collaudo con dischi di prova: collegamento a servizio attivo senza rescan, più 
 
 ## Mountpoint temporanei (0.5.2)
 
-Dopo uno smontaggio riuscito (unmount, disable, hard sleep o stop), NAS-USB rimuove con `rmdir` il mountpoint vuoto appena smontato, indipendentemente da chi abbia creato la directory. Il percorso deriva dal mount effettivo, verificato come gestito da NAS-USB. Se rimangono mount o non è possibile verificare il loro stato, non tenta la rimozione; se la directory non è vuota, è un symlink o non è rimovibile, la conserva. Un errore di sola rimozione viene segnalato ma non impedisce lo standby dopo unmount riuscito. Il cambio RO/RW mantiene il percorso anche durante il tentativo di ripristino. Nessun registro separato delle directory, nessuna pulizia generale di /srv/nas. Le directory non utilizzate da un mount appena smontato non vengono toccate.
+Dopo uno smontaggio riuscito (unmount, disable, hard sleep o stop), NAS-USB rimuove con `rmdir` il mountpoint vuoto appena smontato, indipendentemente da chi abbia creato la directory. Il percorso deriva dal mount effettivo, verificato come gestito da NAS-USB. Se rimangono mount o non è possibile verificare il loro stato, non tenta la rimozione; se la directory non è vuota, è un symlink o non è rimovibile, la conserva. Un errore di sola rimozione viene segnalato ma non impedisce lo standby dopo unmount riuscito. Il cambio RO/RW mantiene il percorso anche durante il tentativo di ripristino. Nessun registro separato delle directory. La procedura opzionale `cleanup-empty` rimuove con `rmdir` anche le directory vuote non montate direttamente sotto `/srv/nas`, comprese quelle nascoste, senza ricorsione né distinzione per creatore. Conserva file, link simbolici, directory non vuote, mount e directory contenenti mount. Se il root è montato o lo stato dei mount è sconosciuto, salta la pulizia; le directory non rimovibili restano e vengono segnalate. La pulizia è best effort e non interrompe le procedure energetiche. Richiamabile anche a servizio fermo.
 
 ## CLI
 
@@ -211,13 +211,14 @@ on_stop=hard-sleep-all
 on_start=usb-root-enable
 on_stop=standby-all usb-root-disable
 # OPPURE: isolamento xHCI.
-on_start=pci-bind
-on_stop=standby-all pci-unbind
+on_start=cleanup-empty pci-bind
+on_stop=cleanup-empty standby-all pci-unbind
 ```
 
 È possibile eseguire una singola procedura senza parametri, anche a servizio fermo:
 
 ```sh
+sudo nas-usb procedure cleanup-empty
 sudo nas-usb procedure standby-all
 sudo nas-usb procedure usb-root-disable
 sudo nas-usb procedure usb-root-enable

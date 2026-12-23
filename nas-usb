@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.5.4
+VERSION=0.5.5
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -120,7 +120,22 @@ mounts() (
     awk -v mm="$mm" '$3==mm {print $5} END{if(NR==0) exit 2}' "$MI"
 )
 occupied() (
-    state=$(awk -v p="$1" '$5==p || index($5,p "/")==1 {found=1} END{if(NR) print (found ? "occupied" : "clear")}' "$MI") || exit 0
+    state=$(NAS_USB_PATH="$1" awk '
+        BEGIN {
+            # mountinfo escapes whitespace and backslashes; preserve literal names.
+            raw=ENVIRON["NAS_USB_PATH"]
+            for(i=1;i<=length(raw);i++) {
+                c=substr(raw,i,1)
+                if(c=="\\") p=p "\\134"
+                else if(c==" ") p=p "\\040"
+                else if(c=="\t") p=p "\\011"
+                else if(c=="\n") p=p "\\012"
+                else p=p c
+            }
+        }
+        $5==p || index($5,p "/")==1 {found=1}
+        END{if(NR) print (found ? "occupied" : "clear")}
+    ' "$MI") || exit 0
     [ "$state" != clear ]
 )
 # Any residual NAS mount, even from a disappeared device, prevents isolation.
@@ -653,8 +668,30 @@ END
     exit "$rc"
 )
 # Lifecycle procedure names are data, not shell expressions.
+# Only direct children of the NAS root. No traversal into volume contents.
+# Housekeeping is best effort: an unavailable mount table or a retained
+# directory must not prevent the configured standby/controller procedures.
+cleanup_empty()
+(
+    if ! awk -v p="$ROOT" '$5==p {mounted=1} END{exit (NR==0 || mounted)}' "$MI"; then
+        log "Empty-directory cleanup skipped: NAS root mounted or mount state unknown: $ROOT"
+        exit 0
+    fi
+    for path in "$ROOT"/* "$ROOT"/.[!.]* "$ROOT"/..?*; do
+        [ ! -L "$path" ] || continue
+        ! occupied "$path" || continue
+        [ -d "$path" ] || continue
+        if rmdir -- "$path" 2>/dev/null; then
+            log "Removed empty NAS directory: $path"
+        else
+            log "Empty-directory cleanup retained: $path"
+        fi
+    done
+    exit 0
+)
+
 procedure_known() {
-    case $1 in none|standby-all|hard-sleep-all|wake-all|usb-root-disable|usb-root-enable|pci-unbind|pci-bind) return 0;; *) return 1;; esac
+    case $1 in none|standby-all|hard-sleep-all|wake-all|usb-root-disable|usb-root-enable|pci-unbind|pci-bind|cleanup-empty) return 0;; *) return 1;; esac
 }
 procedure_sequence() (
     set -f
@@ -795,6 +832,7 @@ procedures_run() (
         log "Procedure: $name"
         case $name in
             none) :;;
+            cleanup-empty) cleanup_empty;;
             standby-all|hard-sleep-all) procedure_disks "$name";;
             wake-all) procedure_wake_all;;
             usb-root-disable) root_transition 1;;

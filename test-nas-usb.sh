@@ -992,5 +992,88 @@ live_port_report()
     [ ! -e "$RUN/hard" ] && [ ! -e "$RUN/mounts" ]
 }
 check 'hard-sleep report comes from live port topology only' live_port_report
+
+# General housekeeping uses real rmdir, with a controlled mountinfo fixture.
+sweep_fixture()
+{
+    hard_fixture
+    cli_fixture
+    mkdir -p "$ROOT/film" "$ROOT/old" "$ROOT/.hidden" "$ROOT/..hidden" \
+        "$ROOT/with space" "$ROOT/nonempty/sub" "$ROOT/nested/child" \
+        "$ROOT/active space" "$ROOT/back\\slash"
+    chmod 000 "$ROOT/old"
+    touch "$ROOT/nonempty/.keep" "$ROOT/plain-file"
+    ln -s "$ROOT/nonempty" "$ROOT/link"
+    printf '11 1 8:2 / %s/nested/child ro - ext4 /dev/other ro\n' "$ROOT" >> "$MI"
+    printf '12 1 8:3 / %s/active\\040space ro - ext4 /dev/other2 ro\n' "$ROOT" >> "$MI"
+    printf '13 1 8:4 / %s/back\\134slash ro - ext4 /dev/other3 ro\n' "$ROOT" >> "$MI"
+}
+sweep_manual()
+{
+    sweep_fixture
+    main procedure cleanup-empty &&
+    [ ! -e "$ROOT/old" ] && [ ! -e "$ROOT/.hidden" ] &&
+    [ ! -e "$ROOT/..hidden" ] && [ ! -e "$ROOT/with space" ] &&
+    [ -d "$ROOT/film" ] && [ -d "$ROOT/active space" ] &&
+    [ -d "$ROOT/back\\slash" ] && [ -d "$ROOT/nested/child" ] &&
+    [ -f "$ROOT/nonempty/.keep" ] && [ -d "$ROOT/nonempty/sub" ] &&
+    [ -f "$ROOT/plain-file" ] && [ -L "$ROOT/link" ] &&
+    [ ! -s "$T/hcase/commands" ] &&
+    main procedure cleanup-empty
+}
+check 'manual cleanup removes only unmounted empty direct directories and is idempotent' sweep_manual
+sweep_unknown_mounts()
+{
+    sweep_fixture
+    : > "$MI"
+    main procedure cleanup-empty && [ -d "$ROOT/old" ] || return 1
+    rm -f "$MI"
+    main procedure cleanup-empty && [ -d "$ROOT/old" ]
+}
+check 'cleanup with missing or empty mountinfo leaves directories alone' sweep_unknown_mounts
+sweep_root_mount()
+{
+    sweep_fixture
+    printf '20 1 8:5 / %s ro - ext4 /dev/other4 ro\n' "$ROOT" >> "$MI"
+    main procedure cleanup-empty && [ -d "$ROOT/old" ]
+}
+check 'cleanup does not traverse a mounted NAS root' sweep_root_mount
+sweep_start()
+{
+    policy_fixture
+    clear_mounts
+    mkdir "$ROOT/old"
+    on_start='cleanup-empty pci-bind'
+    pci_transition() { [ ! -e "$ROOT/old" ]; }
+    sleep() { :; }
+    restore_ports() { :; }
+    scan() { [ ! -e "$ROOT/old" ]; }
+    main _start && [ ! -e "$ROOT/old" ]
+}
+check 'configured startup sweep runs before PCI bind and scan' sweep_start
+sweep_stop()
+{
+    cleanup_fixture
+    cli_fixture
+    mkdir "$ROOT/old"
+    on_stop='cleanup-empty standby-all pci-unbind'
+    pci_transition() {
+        [ "$1" = unbind ] && [ ! -e "$ROOT/film" ] &&
+        [ ! -e "$ROOT/old" ] && grep -q '^hdparm -y' "$T/hcase/commands"
+    }
+    main _stop && [ ! -e "$ROOT/old" ] && [ ! -e "$ROOT/film" ]
+}
+check 'configured stop sweep runs after unmount and before PCI isolation' sweep_stop
+sweep_stop_busy()
+{
+    cleanup_fixture
+    cli_fixture
+    mkdir "$ROOT/old"
+    FAIL_UNMOUNT=yes
+    on_stop='cleanup-empty standby-all pci-unbind'
+    ! main _stop && [ -d "$ROOT/old" ] && [ -d "$ROOT/film" ] &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'failed shutdown unmount skips sweep and energy procedures' sweep_stop_busy
 printf '%s passed, %s failed\n' "$pass" "$fail_count"
 [ "$fail_count" = 0 ]
