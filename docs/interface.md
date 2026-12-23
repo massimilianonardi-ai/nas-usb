@@ -1,4 +1,4 @@
-# NAS-USB — riferimento delle interfacce v0.5.5
+# NAS-USB — riferimento delle interfacce v0.5.6
 
 Stato: gestione da stato Linux corrente; collaudo reale da completare.
 Baseline fisicamente validata: v0.4.0, commit c0734202e3a150e557fac78877dc16a68d2465a7.
@@ -45,6 +45,8 @@ Sintassi generale: `nas-usb COMANDO [ARGOMENTI]`. Tutti i comandi operativi rich
 |---|---|
 | `mount VOLUME` | Monta in RO un singolo filesystem supportato. Rifiuta disco disabilitato o mount estraneo. Può essere una partizione o un filesystem direttamente sul disco senza tabella partizioni. |
 | `unmount VOLUME` | Smonta un singolo filesystem gestito; rimuove con rmdir il mountpoint vuoto appena smontato, indipendentemente dal creatore della directory. Non esegue standby né cambia flag disabled. |
+| `mount usb:PORT` | Monta tutti i filesystem supportati del disco collegato in RO, preservando mount esistenti e flag; nessun wake/enable o comando ATA implicito. |
+| `unmount usb:PORT` | Tenta lo smontaggio di tutti i nodi del disco collegato con gli stessi controlli del singolo volume; nessuno standby o cambio flag. |
 | `remount VOLUME ro\|rw` | Smonta e rimonta con la modalità richiesta, sul medesimo percorso; se fallisce tenta il ripristino della modalità precedente. |
 | `remount DISK ro\|rw` | Applica la modalità a tutti i filesystem supportati del disco; verifica prima che tutti siano già montati entro il perimetro NAS-USB. Non è atomico tra volumi. |
 
@@ -69,12 +71,12 @@ Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collision
 
 ### Identificatori
 
-- Disco: nome kernel (es. sdb), device path (/dev/sdb), posizione USB (usb:9-1.3, solo esempio) oppure label/UUID direttamente associati al nodo disco.
-- Volume: nome kernel (es. sdb1), device path (/dev/sdb1), label o UUID univoci del filesystem. Il volume può coincidere con il nodo disco.
-- Le label/UUID sono lette da udev in cache. Un identificatore che ha sintassi di nome kernel è riservato alla ricerca per nome kernel.
-- I comandi per disco non risalgono automaticamente da label/UUID di una partizione al suo disco padre; usare il nome del disco o l'identificatore USB.
-- Un target USB identifica la posizione, non l'identità permanente del disco. È ammesso anche il peer reciproco non ambiguo. Per una porta disabilitata senza disco il target è risolto dalla topologia sysfs corrente; usare la posizione USB per wake/enable/power/release, non il vecchio nome kernel.
-- Mount/unmount non accettano target USB; remount del disco intero connesso sì. Target sconosciuti o ambigui sono rifiutati.
+- Nome kernel (es. sdb o sdb1) o device path (/dev/sdb, /dev/sdb1): riservati alla ricerca esatta, con ambito disco/volume già previsto.
+- Nome breve del mountpoint (es. Movie, Movie--UUID): se il mount corrente esiste e risulta gestito, prevale sulla label/UUID omonima. Se non esiste si cerca la label/UUID univoca in cache udev. Il percorso completo /srv/nas/NAME richiede invece un mount gestito attivo, senza fallback.
+- Mount estranei, sovrapposti, non verificabili o con stato mountinfo sconosciuto sono rifiutati, senza scelta arbitraria. Una directory vuota non identifica un volume. Nomi brevi di mount non sono identità persistenti: possono cambiare associazione al riavvio.
+- Label/UUID univoci (incluse partizioni) identificano un volume; per i comandi su disco si risale al disco padre, deduplicando più corrispondenze sullo stesso disco. Ambiguità tra dischi o tra volumi, secondo l'ambito, rifiutata prima delle operazioni. Nessun nuovo probe di dischi estranei per la risoluzione.
+- USB identifica la posizione, non l'identità permanente del disco; peer reciproco accettato se non ambiguo. Per porte disabilitate senza disco usare USB per wake/enable/power/release. I numeri dei bus possono cambiare dopo PCI bind/reboot.
+- Mount/unmount/remount tramite USB operano su tutti i filesystem del disco connesso (unmount verifica tutti i nodi, rifiuta mount estranei; remount richiede tutti i supportati già montati). Operazioni bulk non atomiche, errori aggregati, nessuno smontaggio forzato; mount/unmount non modificano flag né inviano comandi ATA. Per mount/unmount senza USB resta il singolo filesystem.
 
 ### Disponibilità
 
@@ -174,7 +176,7 @@ Gli ultimi due parametri possono essere omessi nei file di configurazione preced
 | Mount iniziale | RO |
 | Timeout singolo comando run | 45 s, kill grace 3 s |
 | Timeout systemd start/stop | 900 s ciascuno |
-| Lock | Stop: 60 s; hotplug: 600 s; altre operazioni non bloccanti |
+| Lock | Stop: 60 s; hotplug: 600 s; altre operazioni: attesa massima 5 s |
 | udev settle | 20 s |
 | Persistenza | solo soft-disable per istanza fino a enable/start; mount e porte interrogati a runtime |
 
@@ -184,7 +186,7 @@ NAS-USB conserva After=local-fs.target; i mount locali hanno normalmente Before=
 
 ## 4. Decisione di consolidamento
 
-L'operatore ha confermato il mantenimento dei nomi della 0.4.0. Le rinomine esplorate (power-status, cleanup, disks-*, pci_controller, startup_wait_seconds, mount_gid, usb_timeout_seconds) non sono approvate né implementate. Non sono alias o chiavi accettate. La 0.5.0 aggiunge l'automount su evento add approvato; la 0.5.2 rimuove il mountpoint vuoto appena smontato senza un registro separato delle directory. La 0.5.4 elimina i registri dei mount e delle porte hard sleep e i drop-in dinamici, mantenendo la disabilitazione logica e il lock. Release riabilita porte correnti e release --stale pulisce solo i flag obsoleti. La 0.5.5 aggiunge `cleanup-empty` alle procedure di lifecycle, senza cambiare i default o gli identificatori dei comandi.
+L'operatore ha confermato il mantenimento dei nomi della 0.4.0. Le rinomine esplorate (power-status, cleanup, disks-*, pci_controller, startup_wait_seconds, mount_gid, usb_timeout_seconds) non sono approvate né implementate. Non sono alias o chiavi accettate. La 0.5.0 aggiunge l'automount su evento add approvato; la 0.5.2 rimuove il mountpoint vuoto appena smontato senza un registro separato delle directory. La 0.5.4 elimina i registri dei mount e delle porte hard sleep e i drop-in dinamici, mantenendo la disabilitazione logica e il lock. Release riabilita porte correnti e release --stale pulisce solo i flag obsoleti. La 0.5.5 aggiunge `cleanup-empty` alle procedure di lifecycle, senza cambiare i default. La 0.5.6 estende gli identificatori e le operazioni bulk USB e introduce una breve attesa del lock, senza nuovo stato o configurazione.
 
 ## 5. Riferimento di validazione
 

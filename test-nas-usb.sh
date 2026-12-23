@@ -380,9 +380,9 @@ wake_error() {
 check 'ordinary ATA wake failure remains an error' wake_error
 unknown_usb() {
     hard_fixture; cli_fixture
-    ! main wake usb:1-1.99 && ! main mount usb:1-1.2 && [ ! -s "$T/hcase/commands" ]
+    ! main wake usb:1-1.99 && ! main mount usb:1-1.99 && ! main unmount usb:1-1.99 && [ ! -s "$T/hcase/commands" ]
 }
-check 'unknown USB target and USB partition operations refused' unknown_usb
+check 'unknown USB targets refused without device I/O' unknown_usb
 ambiguous_usb() {
     hard_fixture; cli_fixture
     attach_disk sdc 51 "$h3" 2-1.2 "$p3" serial-2
@@ -1075,5 +1075,182 @@ sweep_stop_busy()
     ! grep -q '^hdparm' "$T/hcase/commands"
 }
 check 'failed shutdown unmount skips sweep and energy procedures' sweep_stop_busy
+
+# Resolver scenarios use live-shaped sysfs/mountinfo and cached udev data.
+selector_fixture()
+{
+    nested_port || return 1
+    cli_fixture
+    printf '8:32\n' > "$SYS/class/block/sdc/dev"
+    printf '8:33\n' > "$SYS/class/block/sdc1/dev"
+    clear_mounts
+    udevadm() {
+        case $* in
+            *sda1) printf 'ID_FS_UUID=uuid-1\nID_FS_LABEL=Movie\n';;
+            *sdc1) printf 'ID_FS_UUID=uuid-2\nID_FS_LABEL=Movie\n';;
+            *sda2) printf 'ID_FS_UUID=uuid-3\nID_FS_LABEL=Movie\n';;
+        esac
+    }
+}
+selector_partition()
+{
+    hard_fixture; cli_fixture
+    [ "$(resolve FILM disk)" = 'sda 41 sda' ] &&
+    [ "$(resolve uuid-1 disk)" = 'sda 41 sda' ] &&
+    [ "$(resolve FILM volume)" = 'sda 41 sda1' ] &&
+    main power FILM && grep -q '^hdparm -C /dev/sda$' "$T/hcase/commands"
+}
+check 'partition label and UUID resolve to parent for public disk command' selector_partition
+selector_ambiguous()
+{
+    selector_fixture || return 1
+    ! main power Movie && ! main unmount Movie &&
+    [ ! -s "$T/hcase/commands" ]
+}
+check 'duplicate label without matching mount refused before I/O' selector_ambiguous
+selector_mountnames()
+{
+    selector_fixture || return 1
+    printf '10 1 8:1 / %s/Movie ro - ext4 /dev/sda1 ro\n' "$ROOT" >> "$MI"
+    printf '11 1 8:33 / %s/Movie--uuid-2 ro - ext4 /dev/sdc1 ro\n' "$ROOT" >> "$MI"
+    [ "$(resolve Movie disk)" = 'sda 41 sda' ] &&
+    [ "$(resolve Movie volume)" = 'sda 41 sda1' ] &&
+    [ "$(resolve "$ROOT/Movie" volume)" = 'sda 41 sda1' ] &&
+    [ "$(resolve Movie--uuid-2 disk)" = 'sdc 51 sdc' ] &&
+    [ "$(resolve uuid-2 disk)" = 'sdc 51 sdc' ] &&
+    main power Movie--uuid-2 && grep -q '^hdparm -C /dev/sdc$' "$T/hcase/commands"
+}
+check 'live basename wins over duplicate label; suffix and exact path select actual mount' selector_mountnames
+selector_changed_mount()
+{
+    selector_fixture || return 1
+    printf '10 1 8:33 / %s/Movie ro - ext4 /dev/sdc1 ro\n' "$ROOT" >> "$MI"
+    [ "$(resolve Movie disk)" = 'sdc 51 sdc' ] &&
+    clear_mounts && ! resolve "$ROOT/Movie" disk && ! resolve Movie disk
+}
+check 'short name follows current mount, full path never falls back to label' selector_changed_mount
+selector_foreign()
+{
+    selector_fixture || return 1
+    printf '10 1 8:99 / %s/Movie ro - ext4 /dev/other ro\n' "$ROOT" >> "$MI"
+    ! main power Movie && [ ! -s "$T/hcase/commands" ]
+}
+check 'foreign mountpoint refuses fallback to metadata' selector_foreign
+selector_stacked()
+{
+    selector_fixture || return 1
+    printf '10 1 8:1 / %s/Movie ro - ext4 /dev/sda1 ro\n11 10 8:33 / %s/Movie ro - ext4 /dev/sdc1 ro\n' "$ROOT" "$ROOT" >> "$MI"
+    ! main power Movie && [ ! -s "$T/hcase/commands" ]
+}
+check 'stacked mountpoint refuses selection' selector_stacked
+selector_no_mountinfo()
+{
+    selector_fixture || return 1
+    : > "$MI"
+    ! main power Movie && ! main power uuid-2 && [ ! -s "$T/hcase/commands" ]
+}
+check 'unknown mount state fails closed for short mount or metadata names' selector_no_mountinfo
+add_partition()
+{
+    bp=$(readlink -e "$SYS/class/block/sda") || return 1
+    mkdir -p "$bp/sda2/holders"
+    printf '2\n' > "$bp/sda2/partition"
+    printf '8:2\n' > "$bp/sda2/dev"
+    ln -s "$bp/sda2" "$SYS/class/block/sda2"
+}
+selector_same_disk()
+{
+    hard_fixture; cli_fixture
+    clear_mounts
+    add_partition || return 1
+    udevadm() { case $* in *sda1|*sda2) printf 'ID_FS_LABEL=Movie\n';; esac; }
+    [ "$(resolve Movie disk)" = 'sda 41 sda' ] && ! resolve Movie volume &&
+    ! resolve sda1 disk && [ "$(resolve sda1 volume)" = 'sda 41 sda1' ]
+}
+check 'duplicate metadata on one disk deduplicated only for disk-wide commands' selector_same_disk
+bulk_fixture()
+{
+    hard_fixture
+    cli_fixture
+    clear_mounts
+    add_partition || return 1
+    stat() { case $* in *%u:%a*) echo 0:755;; *%u*) echo 0;; *) return 1;; esac; }
+    probe() {
+        case $2 in TYPE) echo ext4;; LABEL|UUID) echo "$1";; *) return 1;; esac
+    }
+    run() {
+        printf '%s\n' "$*" >> "$T/hcase/commands"
+        case $1 in
+            mount)
+                node=${7##*/}
+                mm=$(cat "$SYS/class/block/$node/dev") || return 1
+                printf '10 1 %s / %s ro - ext4 /dev/%s ro\n' "$mm" "$8" "$node" >> "$MI";;
+            umount)
+                [ "${BUSY_PATH:-}" != "$3" ] || return 1
+                awk -v p="$3" '$5!=p' "$MI" > "$MI.new" && mv "$MI.new" "$MI";;
+            *) return 1;;
+        esac
+    }
+}
+bulk_usb()
+{
+    bulk_fixture || return 1
+    main mount usb:1-1.2 &&
+    managed_mount sda 41 sda1 "$ROOT/sda1" &&
+    managed_mount sda 41 sda2 "$ROOT/sda2" &&
+    main unmount usb:2-1.2 &&
+    nas_mounts_clear && [ ! -e "$ROOT/sda1" ] && [ ! -e "$ROOT/sda2" ] &&
+    [ ! -e "$RUN/disabled/sda.41" ] &&
+    [ "$(grep -c '^mount ' "$T/hcase/commands")" = 2 ] &&
+    [ "$(grep -c '^umount ' "$T/hcase/commands")" = 2 ] &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'public USB mount and peer unmount operate on both filesystems without energy changes' bulk_usb
+bulk_busy()
+{
+    bulk_fixture || return 1
+    main mount usb:1-1.2 || return 1
+    BUSY_PATH=$ROOT/sda1
+    ! main unmount usb:1-1.2 &&
+    managed_mount sda 41 sda1 "$ROOT/sda1" &&
+    [ ! -e "$ROOT/sda2" ] && [ ! -e "$RUN/disabled/sda.41" ] &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'bulk unmount reports partial busy failure, still unmounts other volume, no standby' bulk_busy
+bulk_disabled()
+{
+    bulk_fixture || return 1
+    : > "$RUN/disabled/sda.41"
+    ! main mount usb:1-1.2 && [ ! -s "$T/hcase/commands" ]
+}
+check 'bulk mount never implicitly enables soft-disabled disk' bulk_disabled
+bulk_already_mounted()
+{
+    bulk_fixture || return 1
+    main mount usb:1-1.2 && main mount usb:1-1.2 &&
+    [ "$(grep -c '^mount ' "$T/hcase/commands")" = 2 ] &&
+    ! grep -q '^hdparm' "$T/hcase/commands"
+}
+check 'bulk mount is idempotent and does not change existing modes' bulk_already_mounted
+lock_wait()
+{
+    hard_fixture; cli_fixture
+    # The independent holder uses a real flock, not a mocked lock.
+    (
+        exec 8>"$RUN/lock"
+        flock -x 8 || exit 1
+        : > "$T/hcase/locked"
+        sleep 1
+    ) &
+    holder=$!
+    i=0
+    while [ ! -e "$T/hcase/locked" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i+1)); done
+    if [ ! -e "$T/hcase/locked" ]; then wait "$holder"; return 1; fi
+    main power sda
+    rc=$?
+    wait "$holder" || return 1
+    [ "$rc" = 0 ] && grep -q '^hdparm -C /dev/sda$' "$T/hcase/commands"
+}
+check 'ordinary command waits for a real transient flock holder' lock_wait
 printf '%s passed, %s failed\n' "$pass" "$fail_count"
 [ "$fail_count" = 0 ]
