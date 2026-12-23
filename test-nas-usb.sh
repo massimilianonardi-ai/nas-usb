@@ -1227,7 +1227,12 @@ check 'bulk mount never implicitly enables soft-disabled disk' bulk_disabled
 bulk_already_mounted()
 {
     bulk_fixture || return 1
-    main mount usb:1-1.2 && main mount usb:1-1.2 &&
+    main mount usb:1-1.2 || return 1
+    # Simulate one existing RW mount. Bulk RO mount must not convert it.
+    sed -i '/\/sda1 /s/ ro / rw /g' "$MI"
+    [ "$(mode "$ROOT/sda1")" = rw ] &&
+    main mount usb:1-1.2 &&
+    [ "$(mode "$ROOT/sda1")" = rw ] && [ "$(mode "$ROOT/sda2")" = ro ] &&
     [ "$(grep -c '^mount ' "$T/hcase/commands")" = 2 ] &&
     ! grep -q '^hdparm' "$T/hcase/commands"
 }
@@ -1240,11 +1245,11 @@ lock_wait()
         exec 8>"$RUN/lock"
         flock -x 8 || exit 1
         : > "$T/hcase/locked"
-        sleep 1
+        command sleep 1
     ) &
     holder=$!
     i=0
-    while [ ! -e "$T/hcase/locked" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i+1)); done
+    while [ ! -e "$T/hcase/locked" ] && [ "$i" -lt 100 ]; do command sleep 0.02; i=$((i+1)); done
     if [ ! -e "$T/hcase/locked" ]; then wait "$holder"; return 1; fi
     main power sda
     rc=$?
