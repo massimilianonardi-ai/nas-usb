@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.5.6
+VERSION=0.5.7
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -947,11 +947,119 @@ END
     [ "$count" = 1 ] || { fail "Ambiguous managed target: $1; use USB position, UUID or exact mountpoint"; exit 10; }
     printf '%s\n' "$result"
 )
-usage() { printf '%s\n' 'nas-usb start|stop|controllers|list|status|rescan' 'nas-usb enable|wake|power TARGET' 'nas-usb disable DISK [--hard]' 'nas-usb standby DISK' 'nas-usb release usb:PORT|--stale' 'nas-usb procedure NAME' 'nas-usb mount|unmount VOLUME|usb:PORT' 'nas-usb remount TARGET ro|rw'; }
+# Diagnostic selection: a disk/USB target includes all current block nodes;
+# a partition, filesystem identifier or live mount name selects one volume.
+users_nodes()
+(
+    if [ "$#" = 0 ]; then
+        selected=$(disks "$controller") || exit 1
+        selected=$(printf '%s\n' "$selected" | awk 'NF==3 {print $1,$2,$1}')
+    else
+        case $1 in
+            usb:*) selected=$(resolve_usb "$1") || exit 2;;
+            *) selected=$(resolve "$1" volume) || exit 3;;
+        esac
+    fi
+    while read -r d seq n; do
+        [ -n "$d" ] || continue
+        if [ "$d" = "$n" ]; then
+            ns=$(nodes "$d") || { fail "Cannot enumerate usage nodes: $d"; exit 4; }
+        else
+            ns=$n
+        fi
+        for n in $ns; do
+            verify "$d" "$seq" "$n" || exit 5
+            mm=$(cat "$SYS/class/block/$n/dev") || { fail "Cannot read usage device number: $n"; exit 6; }
+            printf '%s\n' "$mm" | grep -Eq '^[0-9]+:[0-9]+$' ||
+                { fail "Invalid usage device number: $n"; exit 7; }
+            printf '%s %s %s %s\n' "$d" "$seq" "$n" "$mm"
+        done
+    done <<END
+$selected
+END
+)
+
+# A diagnostic snapshot only. Do not equate an empty lsfd result with a
+# successful unmount: kernel references, races and inaccessible processes
+# may not be represented. Never signal processes or change storage state.
+report_users()
+(
+    inventory=$(users_nodes "$@") || exit 1
+    if [ -z "$inventory" ]; then
+        printf '%s\n' 'No connected managed block devices'
+        exit 0
+    fi
+    command -v lsfd >/dev/null 2>&1 ||
+        { fail 'users requires lsfd (Ubuntu package util-linux-extra)'; exit 2; }
+    filter=
+    while read -r d seq n mm; do
+        if [ -n "$filter" ]; then filter="$filter || "; fi
+        filter="$filter(MAJ:MIN == \"$mm\")"
+    done <<END
+$inventory
+END
+    # One native process scan for the complete selection, not one per disk.
+    refs=$(run lsfd --raw --noheadings --notruncate \
+        --output MAJ:MIN,PID,UID,COMMAND,ASSOC,MODE,NAME \
+        --filter "$filter") ||
+        { fail 'lsfd usage inspection failed or timed out'; exit 3; }
+    # Recheck the selected generations before attributing the snapshot.
+    while read -r d seq n mm; do
+        verify "$d" "$seq" "$n" || exit 4
+        [ "$(cat "$SYS/class/block/$n/dev")" = "$mm" ] ||
+            { fail "Usage device number changed during inspection: $n"; exit 5; }
+    done <<END
+$inventory
+END
+    printf '%s\n' 'Process references: snapshot, not an unmount safety guarantee'
+    while read -r d seq n mm; do
+        path=$(mounts "$n") || { fail "Cannot inspect host mounts for usage: $n"; exit 6; }
+        printf '/dev/%s (disk=/dev/%s, diskseq=%s, device=%s)\n' "$n" "$d" "$seq" "$mm"
+        if [ -n "$path" ]; then
+            printf '%s\n' "$path" | sed 's/^/  host mount: /'
+        else
+            printf '%s\n' '  no host mount'
+        fi
+        for h in "$SYS/class/block/$n/holders/"*; do
+            [ -e "$h" ] || continue
+            printf '  kernel holder: %s\n' "${h##*/}"
+        done
+        rows=$(printf '%s\n' "$refs" | awk -v mm="$mm" '
+            $1==mm {sub(/^[^[:space:]]+[[:space:]]+/,""); print}
+        ')
+        if [ -n "$rows" ]; then
+            printf '%s\n' '  PID UID COMMAND ASSOC MODE NAME'
+            printf '%s\n' "$rows" | sed 's/^/  /'
+        else
+            printf '%s\n' '  no process references detected'
+        fi
+    done <<END
+$inventory
+END
+    # Use host PIDs and native cgroups/namespaces; no container inventory
+    # or knowledge of a particular container runtime is required.
+    pids=$(printf '%s\n' "$refs" | awk '$2 ~ /^[0-9]+$/ && !seen[$2]++ {print $2}')
+    if [ -n "$pids" ]; then
+        printf '%s\n' 'Process context (may change after the snapshot):'
+        for pid in $pids; do
+            ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || ns=unavailable
+            printf '  PID %s %s\n' "$pid" "$ns"
+            if [ -r "/proc/$pid/cgroup" ]; then
+                sed 's/^/    cgroup: /' "/proc/$pid/cgroup" 2>/dev/null ||
+                    printf '%s\n' '    cgroup unavailable'
+            else
+                printf '%s\n' '    cgroup unavailable'
+            fi
+        done
+    fi
+)
+
+usage() { printf '%s\n' 'nas-usb start|stop|controllers|list|status|rescan' 'nas-usb enable|wake|power TARGET' 'nas-usb users [TARGET]' 'nas-usb disable DISK [--hard]' 'nas-usb standby DISK' 'nas-usb release usb:PORT|--stale' 'nas-usb procedure NAME' 'nas-usb mount|unmount VOLUME|usb:PORT' 'nas-usb remount TARGET ro|rw'; }
 main() {
     action=${1:-}; [ "$#" -eq 0 ] || shift
     case $action in --version) echo "$VERSION"; return;; -h|--help) usage; return;; esac
     case $action in start|stop|controllers|list|status|rescan|_start|_stop) [ "$#" = 0 ] || return 2;;
+        users) [ "$#" = 0 ] || { [ "$#" = 1 ] && [ -n "$1" ]; } || return 2;;
         _hotplug) [ "$#" = 1 ] && [ -n "$1" ] || return 2;;
         procedure) [ "$#" = 1 ] && procedure_known "$1" || return 2;;
         release) [ "$#" = 1 ] || return 2; case $1 in usb:*) :;; --stale) :;; *) return 2;; esac;;
@@ -972,6 +1080,7 @@ main() {
     esac || { fail "Another operation in progress: $action"; return 1; }
     case $action in
         list|status) if [ "$action" = status ]; then printf 'Service: %s\n' "$(systemctl show -p ActiveState --value nas-usb.service)"; fi; report "$action"; return;;
+        users) report_users "$@"; return;;
         _start)
             procedures_run "$on_start" || return 1
             sleep "$startup_wait"

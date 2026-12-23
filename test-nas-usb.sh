@@ -1257,5 +1257,87 @@ lock_wait()
     [ "$rc" = 0 ] && grep -q '^hdparm -C /dev/sda$' "$T/hcase/commands"
 }
 check 'ordinary command waits for a real transient flock holder' lock_wait
+
+users_fixture()
+{
+    hard_fixture
+    cli_fixture
+    # Native lsfd is the only substituted diagnostic backend here.
+    lsfd() { :; }
+    run()
+    {
+        printf '%s\n' "$*" >> "$T/hcase/commands"
+        [ "$1" = lsfd ] || return 1
+        [ "${FAIL_LSFD:-no}" != yes ] || return 9
+        if [ "${USERS_EMPTY:-no}" != yes ]; then
+            case $* in *'MAJ:MIN == "8:0"'*) printf '8:0 100 0 tool 7 r-- /dev/sda\n';; esac
+            case $* in *'MAJ:MIN == "8:1"'*) printf '8:1 101 1000 reader cwd --- /srv/nas/film\n8:1 101 1000 reader 8 r-- /srv/nas/film/a file\n';; esac
+        fi
+        if [ "${USERS_STALE:-no}" = yes ]; then
+            printf '42\n' > "$SYS/class/block/sda/diskseq"
+        fi
+    }
+}
+users_all()
+{
+    users_fixture
+    mkdir "$SYS/class/block/sda1/holders/dm-0"
+    main users > "$T/users" &&
+    grep -q '^/dev/sda ' "$T/users" &&
+    grep -q '^/dev/sda1 ' "$T/users" &&
+    grep -q '100 0 tool 7 r-- /dev/sda' "$T/users" &&
+    grep -q '101 1000 reader cwd --- /srv/nas/film' "$T/users" &&
+    grep -q 'a file' "$T/users" &&
+    grep -q 'kernel holder: dm-0' "$T/users" &&
+    [ "$(wc -l < "$T/hcase/commands")" = 1 ] &&
+    grep -q '^lsfd ' "$T/hcase/commands"
+}
+check 'users groups raw device and filesystem references and holders with one scan' users_all
+users_select()
+{
+    users_fixture
+    main users film > "$T/users" &&
+    grep -q '^/dev/sda1 ' "$T/users" &&
+    ! grep -q '^/dev/sda ' "$T/users" &&
+    main users /dev/sda1 > "$T/users" &&
+    grep -q '^/dev/sda1 ' "$T/users" &&
+    main users usb:2-1.2 > "$T/users" &&
+    grep -q '^/dev/sda ' "$T/users" &&
+    grep -q '^/dev/sda1 ' "$T/users"
+}
+check 'users reuses volume selector and reciprocal USB disk selector' users_select
+users_empty()
+{
+    users_fixture
+    USERS_EMPTY=yes
+    systemctl() { return 1; }
+    main users /dev/sda > "$T/users" &&
+    grep -q 'no process references detected' "$T/users" &&
+    grep -q 'not an unmount safety guarantee' "$T/users"
+}
+check 'users works with inactive service and reports empty snapshot without claiming safety' users_empty
+users_error()
+{
+    users_fixture
+    FAIL_LSFD=yes
+    ! main users > "$T/users" &&
+    ! grep -q 'no process references detected' "$T/users"
+}
+check 'users backend failure is not reported as absence of references' users_error
+users_stale()
+{
+    users_fixture
+    USERS_STALE=yes
+    ! main users > "$T/users" &&
+    ! grep -q '^/dev/sda ' "$T/users"
+}
+check 'users rejects a changed disk generation after scan' users_stale
+users_unknown()
+{
+    users_fixture
+    ! main users nonexistent && ! main users usb:1-1.99 &&
+    [ ! -s "$T/hcase/commands" ]
+}
+check 'users rejects unknown targets before process scan' users_unknown
 printf '%s passed, %s failed\n' "$pass" "$fail_count"
 [ "$fail_count" = 0 ]
