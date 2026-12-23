@@ -83,7 +83,7 @@ Mount sotto /srv/nas: label sanificata, altrimenti UUID o nome kernel; collision
 
 | Comandi | Servizio attivo | Servizio fermo |
 |---|---|---|
-| start, stop, controllers, list, status, power, release, procedure | sì | sì |
+| start, stop, controllers, list, status, power, users, release, procedure | sì | sì |
 | enable, disable, standby, wake, mount, unmount, remount, rescan | sì | no |
 | help, version | sì | sì |
 
