@@ -1,4 +1,4 @@
-# NAS-USB 0.5.8 — implementazione POSIX shell
+# NAS-USB 0.5.9 — implementazione POSIX shell
 
 Sostituisce integralmente la versione Python 0.1.0. Il programma, l'installer e i test sono script `#!/bin/sh` con sintassi POSIX; nessuna dipendenza da Python, Bash, jq, librerie aggiuntive o interpreti applicativi. Gli strumenti Linux usati (systemd, udev, sysfs, util-linux, GNU coreutils, hdparm) sono volutamente specifici della piattaforma. Non è un software portabile su altri kernel.
 
@@ -23,19 +23,18 @@ L'installer non abilita né avvia il servizio. Se è presente 0.1.0, arrestarlo 
 controller=0000:00:05.0
 startup_wait=15
 standby_minutes=30
-gid=0
 wake_timeout=30
 on_start=none
 on_stop=standby-all
 ```
 
-Indirizzo PCI esemplificativo: usare quello visto **nel guest**. `controllers` mostra nome kernel, diskseq e controller dei dischi dietro hub; collegare un disco di prova prima di eseguirlo. `startup_wait` è una grazia iniziale 0–60 secondi, seguita da udev settle; in assenza di inventario atteso non si può garantire che tutti i dischi siano già stati rilevati. `standby_minutes`: 0, 1–20, 30, 60, 90, 120. `gid`: gruppo numerico per NTFS, FAT ed exFAT, inizialmente root; ext e XFS mantengono i permessi nativi. `wake_timeout`: 1–300 secondi di polling per riconoscimento del disco o disconnessione (oltre al tempo delle operazioni di sistema). Default 30, anche con una configurazione precedente. La configurazione è letta come dati, mai eseguita.
+Indirizzo PCI esemplificativo: usare quello visto **nel guest**. `controllers` mostra nome kernel, diskseq e controller dei dischi dietro hub; collegare un disco di prova prima di eseguirlo. `startup_wait` è una grazia iniziale 0–60 secondi, seguita da udev settle; in assenza di inventario atteso non si può garantire che tutti i dischi siano già stati rilevati. `standby_minutes`: 0, 1–20, 30, 60, 90, 120. La vecchia chiave `gid` è accettata per compatibilità (valore numerico 0–2147483647), ma non influenza più i mount; può essere rimossa dalla configurazione. `wake_timeout`: 1–300 secondi di polling per riconoscimento del disco o disconnessione (oltre al tempo delle operazioni di sistema). Default 30, anche con una configurazione precedente. La configurazione è letta come dati, mai eseguita.
 
 ## Hotplug automatico (0.5.0)
 
 L'installer installa `90-nas-usb.rules` e `nas-usb-hotplug@.service` e ricarica udev e systemd, senza generare eventi sintetici. Il normale evento add USB con filesystem identificato avvia un oneshot con nome volume e diskseq. Sotto il lock esistente (attesa massima 600 secondi), NAS-USB verifica servizio attivo, controller/hub, identità, disabilitazioni logiche e stato delle porte. Monta solo il nuovo volume in RO con le funzioni esistenti e imposta il timer ATA del disco. Un volume già montato non viene sondato o rimontato. After e PartOf coordinano il servizio temporaneo con NAS-USB, senza avviarlo implicitamente.
 
-Il riconoscimento del filesystem deve avvenire nell'evento add; per errori o eventi mancati resta disponibile rescan manuale. Un release della porta può generare un normale add e quindi automount. Disable resta il comando di espulsione sicura. Nessuna modifica ai permessi. L'hard sleep segue la semantica descritta sotto.
+Il riconoscimento del filesystem deve avvenire nell'evento add; per errori o eventi mancati resta disponibile rescan manuale. Un release della porta può generare un normale add e quindi automount. Disable resta il comando di espulsione sicura. L'hard sleep segue la semantica descritta sotto.
 
 ```sh
 sudo journalctl -b -u 'nas-usb-hotplug@*.service' --no-pager
@@ -74,6 +73,8 @@ Per il riferimento dettagliato consolidato di CLI, procedure, configurazione, id
 Target: nome kernel o device path, posizione USB, nome breve del mount corrente oppure label/UUID. I nomi kernel (anche /dev/...) hanno precedenza; altrimenti un mount gestito attivo con nome esatto (es. Movie o Movie--UUID) precede la ricerca univoca di label/UUID nella cache udev. Il percorso completo /srv/nas/NAME seleziona esclusivamente il mount attuale. Se il mount breve non esiste si cerca la label/UUID; mount estranei, sovrapposti o stato non verificabile non consentono il fallback. Per i comandi su disco, la label/UUID di una partizione o il mountpoint identificano il disco padre; più partizioni dello stesso disco contano una volta. Ambiguità tra dischi (o tra volumi per operazioni su singolo filesystem) rifiutata. I nomi dei mount non sono identità persistenti: il disco associato a Movie può cambiare dopo lo startup. Per automazioni usare USB o UUID non in collisione con un nome di mount. USB identifica la posizione e il dispositivo attuale, non un disco storico; il peer reciproco è ammesso, e in hard sleep occorre usare la posizione USB. Con USB, mount/unmount/remount operano su tutti i filesystem del disco (mount dei supportati in RO senza alterare mount esistenti, unmount di tutti i nodi verificati, remount di tutti i supportati già montati). Nessuna atomicità tra filesystem, nessuno standby o enable implicito per mount/unmount. Mount/unmount con target non USB conservano l'ambito del volume. Rescan può rimontare volumi smontati manualmente. Le modalità RW e lo stato soft-disabled non persistono oltre il riavvio del servizio. Lo stato hard sleep deriva dalle porte correnti; allo start vengono recuperate le porte disabilitate degli hub esterni del controller dedicato. Il lock ordinario attende fino a 5 secondi, stop 60 e hotplug 600. Non utilizzare un vecchio nome kernel dopo la disconnessione.
 
 ## Mount e arresto
+
+Dalla 0.5.9, NTFS (ntfs3), FAT ed exFAT ricevono `uid=0,gid=0,fmask=0111,dmask=0000`: proprietà root:root, permessi nominali 0666 sui file e 0777 sulle directory. Attributi e ACL del filesystem possono limitare ulteriormente l'accesso. Tutti i mount conservano `nosuid,nodev,noexec,noatime`; le directory necessitano del permesso di attraversamento. Ext2/3/4 e XFS conservano proprietari, gruppi, modalità e ACL nativi. Nessun chmod/chown dei dati. I mount restano RO per default; solo il remount RW esplicito abilita la scrittura secondo i permessi effettivi. Quando RW, tutti i processi con accesso e permessi sufficienti possono modificare o cancellare i dati, anche nei container. Non sono previste restrizioni AppArmor aggiuntive per NAS-USB.
 
 Mount root `/srv/nas`, root:root, 0755. Nome sanificato da label, altrimenti UUID o nome kernel; collisioni risolte con suffisso UUID/nome kernel, nell'ordine di rilevamento. Non rinomina mount esistenti: se due label sono uguali il nome assegnato può dipendere dall'ordine di scoperta. Directory non montate mode 000. Non usare file manager o client Samba con privilegi root. Supporto iniziale ext2/3/4, XFS, NTFS (ntfs3), exFAT, FAT. Nessuna formattazione, riparazione automatica, LVM, RAID, LUKS, Btrfs, APFS o HFS+. Anche eventuali partizioni tecniche FAT sono candidate: controllare l'inventario. RO predefinito; ext3/4 noload e XFS norecovery. RO non equivale a protezione hardware dalle scritture; un filesystem non pulito potrebbe non montarsi o risultare incoerente. Driver e bridge da verificare. Non forzare mount di volumi non puliti.
 

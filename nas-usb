@@ -5,7 +5,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 077
-VERSION=0.5.8
+VERSION=0.5.9
 CONF=/etc/nas-usb/nas-usb.conf
 SYS=/sys
 RUN=/run/nas-usb
@@ -112,7 +112,7 @@ safe_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-70 | sed 's/
 options() (
     o=$2,nosuid,nodev,noexec,noatime
     case $1:$2 in ext3:ro|ext4:ro) o=$o,noload;; xfs:ro) o=$o,norecovery;; esac
-    case $1 in ntfs|exfat|vfat) o=$o,uid=0,gid=$gid,fmask=0117,dmask=0007;; esac
+    case $1 in ntfs|exfat|vfat) o=$o,uid=0,gid=0,fmask=0111,dmask=0000;; esac
     printf '%s\n' "$o"
 )
 mounts() (

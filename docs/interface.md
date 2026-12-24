@@ -1,4 +1,4 @@
-# NAS-USB — riferimento delle interfacce v0.5.8
+# NAS-USB — riferimento delle interfacce v0.5.9
 
 Stato: gestione da stato Linux corrente; collaudo reale da completare.
 Baseline fisicamente validata: v0.4.0, commit c0734202e3a150e557fac78877dc16a68d2465a7.
@@ -149,7 +149,7 @@ File /etc/nas-usb/nas-usb.conf, formato key=value, non eseguito come shell. Le c
 | controller | nessuno, obbligatorio | BDF PCI USB nel guest (es. 0000:01:00.0); classe 0x0c03. PCI bind/unbind specifico per xHCI. |
 | startup_wait | 15 | 0–60 secondi dopo on_start, prima della discovery; segue udev settle. |
 | standby_minutes | 30 | 0 (timer automatico disabilitato), 1–20, 30, 60, 90, 120 minuti. Non disabilita standby esplicito. Firmware/bridge possono avere comportamento diverso. |
-| gid | 0 | ID numerico gruppo, 0–2147483647; per NTFS/FAT/exFAT. Ext/XFS mantengono permessi nativi. |
+| gid (obsoleta) | 0 | Accettata per compatibilità (0–2147483647), senza effetto sui mount. Può essere omessa. |
 | wake_timeout | 30 | 1–300 secondi di polling per ricomparsa/scomparsa hard sleep, non durata totale dell'operazione. |
 | on_start | none | Sequenza della sezione 2. |
 | on_stop | standby-all | Sequenza della sezione 2. |
@@ -160,7 +160,6 @@ Esempio default per la VM di riferimento:
 controller=0000:01:00.0
 startup_wait=15
 standby_minutes=30
-gid=0
 wake_timeout=30
 on_start=none
 on_stop=standby-all
@@ -175,6 +174,9 @@ Gli ultimi due parametri possono essere omessi nei file di configurazione preced
 | Mount root | /srv/nas, root:root, 0755 |
 | Runtime | /run/nas-usb (disabled, lock) |
 | Mount iniziale | RO |
+| NTFS/FAT/exFAT | uid=0,gid=0,fmask=0111,dmask=0000 (file nominali 0666, directory 0777; attributi/ACL possono limitare l'accesso) |
+| Ext2/3/4, XFS | Proprietà e permessi nativi invariati |
+| Opzioni comuni | nosuid,nodev,noexec,noatime |
 | Timeout singolo comando run | 45 s, kill grace 3 s |
 | Timeout systemd start/stop | 900 s ciascuno |
 | Lock | Stop: 60 s; hotplug: 600 s; altre operazioni: attesa massima 5 s |

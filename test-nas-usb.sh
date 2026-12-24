@@ -54,7 +54,7 @@ bad_timer() { ! timer 25; }
 check 'invalid timer rejected' bad_timer
 check 'safe directory label' test "$(safe_name '../a b;test')" = a_b_test
 check 'ext4 no journal replay RO' test "$(options ext4 ro)" = ro,nosuid,nodev,noexec,noatime,noload
-check 'exfat group RW' test "$(options exfat rw)" = rw,nosuid,nodev,noexec,noatime,uid=0,gid=123,fmask=0117,dmask=0007
+check 'exfat RW fixed root ownership, legacy gid ignored' test "$(options exfat rw)" = rw,nosuid,nodev,noexec,noatime,uid=0,gid=0,fmask=0111,dmask=0000
 config_test() {
     CONF=$T/config
     mkdir -p "$SYS/bus/pci/devices/$controller"
